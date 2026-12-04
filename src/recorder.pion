@@ -293,9 +293,11 @@ pub fn Recorder::finish_into_project(
     regions: out.regions,
     notes: out.notes,
     controls: out.controls,
+    markers: out.markers,
     next_note_id: next_nid,
     next_control_id: next_cid,
     next_region_id: reg_id + 1,
     next_track_id: out.next_track_id,
+    next_marker_id: out.next_marker_id,
   })
 }

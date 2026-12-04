@@ -4,6 +4,8 @@
 
 pub let cc_bank_msb : Int = 0
 pub let cc_volume : Int = 7
+pub let cc_pan : Int = 10
+pub let cc_expression : Int = 11
 pub let cc_sustain : Int = 64
 
 pub enum StageTheme {
@@ -133,6 +135,13 @@ pub struct Region {
   pub duration_ticks : Int
 }
 
+pub struct Marker {
+  pub id : Int
+  pub tick : Int
+  pub name : String
+  pub color_idx : Int
+}
+
 pub struct Track {
   pub id : Int
   pub name : String
@@ -170,10 +179,12 @@ pub struct Project {
   pub regions : Array[Region]
   pub notes : Array[Note]
   pub controls : Array[ControlEvent]
+  pub markers : Array[Marker]
   pub next_note_id : Int
   pub next_control_id : Int
   pub next_region_id : Int
   pub next_track_id : Int
+  pub next_marker_id : Int
 }
 
 pub fn default_track(
@@ -714,6 +725,13 @@ pub fn clone_controls(events : Array[ControlEvent]) -> Array[ControlEvent] {
   out
 }
 
+pub fn clone_markers(markers : Array[Marker]) -> Array[Marker] {
+  let out : Array[Marker] = []
+  let mut i = 0
+  while i < markers.length() { out.push(markers[i]); i += 1 }
+  out
+}
+
 pub fn clone_project(proj : Project) -> Project {
   Project::{
     title: proj.title,
@@ -729,10 +747,12 @@ pub fn clone_project(proj : Project) -> Project {
     regions: clone_regions(proj.regions),
     notes: clone_notes(proj.notes),
     controls: clone_controls(proj.controls),
+    markers: clone_markers(proj.markers),
     next_note_id: proj.next_note_id,
     next_control_id: proj.next_control_id,
     next_region_id: proj.next_region_id,
     next_track_id: proj.next_track_id,
+    next_marker_id: proj.next_marker_id,
   }
 }
 

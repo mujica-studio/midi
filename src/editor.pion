@@ -116,10 +116,12 @@ fn rebuild_project(
     regions: regions,
     notes: notes,
     controls: controls,
+    markers: clone_markers(proj.markers),
     next_note_id: next_note_id,
     next_control_id: next_control_id,
     next_region_id: next_region_id,
     next_track_id: next_track_id,
+    next_marker_id: proj.next_marker_id,
   }
 }
 
@@ -1082,4 +1084,313 @@ pub fn add_chord_notes(
   }
   (cur, ids)
 }
+
+// --- Automation Lanes & Section Markers (v0.6.0) ---
+
+/// Return all automation ControlEvents for a `(track_id, controller)` sorted ascending by tick.
+pub fn automation_points_for(proj : Project, track_id : Int, controller : Int) -> Array[ControlEvent] {
+  let out : Array[ControlEvent] = []
+  let mut i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    if c.track == track_id && c.controller == controller {
+      out.push(c)
+    }
+    i += 1
+  }
+  let mut k = 1
+  while k < out.length() {
+    let cur = out[k]
+    let mut j = k - 1
+    while j >= 0 && out[j].tick > cur.tick {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = cur
+    k += 1
+  }
+  out
+}
+
+/// Evaluate linearly interpolated automation value (0..127) for `(track_id, controller)` at `tick`.
+/// Returns `default_val` when no automation points exist for this track/controller.
+pub fn automation_value_at(
+  proj : Project,
+  track_id : Int,
+  controller : Int,
+  tick : Int,
+  default_val : Int,
+) -> Int {
+  let pts = automation_points_for(proj, track_id, controller)
+  let n = pts.length()
+  if n == 0 { return clamp_int(default_val, 0, 127) }
+  if tick <= pts[0].tick { return clamp_int(pts[0].value, 0, 127) }
+  if tick >= pts[n - 1].tick { return clamp_int(pts[n - 1].value, 0, 127) }
+  let mut i = 0
+  while i + 1 < n {
+    let a = pts[i]
+    let b = pts[i + 1]
+    if tick >= a.tick && tick <= b.tick {
+      let span = b.tick - a.tick
+      if span <= 0 { return clamp_int(b.value, 0, 127) }
+      let t = (tick - a.tick).to_double() / span.to_double()
+      let v = a.value.to_double() + (b.value - a.value).to_double() * t
+      return clamp_int(v.round().to_int(), 0, 127)
+    }
+    i += 1
+  }
+  clamp_int(pts[n - 1].value, 0, 127)
+}
+
+/// Upsert an automation breakpoint on `(track_id, controller)` at `tick` (merges within ±45 ticks).
+pub fn set_automation_point(
+  proj : Project,
+  track_id : Int,
+  controller : Int,
+  tick : Int,
+  value : Int,
+) -> Project {
+  let safe_tick = if tick < 0 { 0 } else { tick }
+  let safe_cc = clamp_int(controller, 0, 127)
+  let safe_val = clamp_int(value, 0, 127)
+  let ch = match find_track(proj, track_id) {
+    Some(tr) => tr.channel
+    None => 0
+  }
+  let mut reg_id = 0
+  let mut ri = 0
+  while ri < proj.regions.length() {
+    if proj.regions[ri].track_id == track_id {
+      reg_id = proj.regions[ri].id
+      break
+    }
+    ri += 1
+  }
+
+  let controls : Array[ControlEvent] = []
+  let mut replaced = false
+  let mut i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    let dt = c.tick - safe_tick
+    let abs_dt = if dt < 0 { -dt } else { dt }
+    if !replaced && c.track == track_id && c.controller == safe_cc && abs_dt <= 45 {
+      controls.push(ControlEvent::{
+        id: c.id,
+        tick: safe_tick,
+        controller: safe_cc,
+        value: safe_val,
+        channel: ch,
+        track: track_id,
+        region_id: c.region_id,
+      })
+      replaced = true
+    } else {
+      controls.push(c)
+    }
+    i += 1
+  }
+
+  let mut next_cid = proj.next_control_id
+  if !replaced {
+    controls.push(ControlEvent::{
+      id: next_cid,
+      tick: safe_tick,
+      controller: safe_cc,
+      value: safe_val,
+      channel: ch,
+      track: track_id,
+      region_id: reg_id,
+    })
+    next_cid += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+    proj.next_note_id, next_cid, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+/// Remove a single automation ControlEvent by ID.
+pub fn delete_automation_point(proj : Project, control_id : Int) -> Project {
+  let controls : Array[ControlEvent] = []
+  let mut i = 0
+  while i < proj.controls.length() {
+    if proj.controls[i].id != control_id {
+      controls.push(proj.controls[i])
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+/// Clear all automation points for `(track_id, controller)`.
+pub fn clear_track_automation(proj : Project, track_id : Int, controller : Int) -> Project {
+  let controls : Array[ControlEvent] = []
+  let mut i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    if !(c.track == track_id && c.controller == controller) {
+      controls.push(c)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+fn sort_markers(ms : Array[Marker]) -> Array[Marker] {
+  let out = clone_markers(ms)
+  let mut k = 1
+  while k < out.length() {
+    let cur = out[k]
+    let mut j = k - 1
+    while j >= 0 && out[j].tick > cur.tick {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = cur
+    k += 1
+  }
+  out
+}
+
+/// Add or replace a Section Marker near `tick` (within ±60 ticks).
+pub fn add_marker(proj : Project, tick : Int, name : String, color_idx : Int) -> Project {
+  let safe_tick = if tick < 0 { 0 } else { tick }
+  let safe_name = if name.length() == 0 { "Section" } else { name }
+  let markers : Array[Marker] = []
+  let mut replaced = false
+  let mut i = 0
+  while i < proj.markers.length() {
+    let m = proj.markers[i]
+    let dt = m.tick - safe_tick
+    let abs_dt = if dt < 0 { -dt } else { dt }
+    if !replaced && abs_dt <= 60 {
+      markers.push(Marker::{ id: m.id, tick: safe_tick, name: safe_name, color_idx: color_idx % 8 })
+      replaced = true
+    } else {
+      markers.push(m)
+    }
+    i += 1
+  }
+  let mut next_mid = proj.next_marker_id
+  if !replaced {
+    markers.push(Marker::{ id: next_mid, tick: safe_tick, name: safe_name, color_idx: color_idx % 8 })
+    next_mid += 1
+  }
+  let norm_t = normalize_tempos(clone_tempos(proj.tempos), proj.bpm)
+  Project::{
+    title: proj.title,
+    composer: proj.composer,
+    ppq: proj.ppq,
+    bpm: norm_t[0].bpm,
+    tempos: norm_t,
+    time_sig_num: proj.time_sig_num,
+    time_sig_den: proj.time_sig_den,
+    split_pitch: proj.split_pitch,
+    visual: proj.visual,
+    tracks: clone_tracks(proj.tracks),
+    regions: clone_regions(proj.regions),
+    notes: clone_notes(proj.notes),
+    controls: clone_controls(proj.controls),
+    markers: sort_markers(markers),
+    next_note_id: proj.next_note_id,
+    next_control_id: proj.next_control_id,
+    next_region_id: proj.next_region_id,
+    next_track_id: proj.next_track_id,
+    next_marker_id: next_mid,
+  }
+}
+
+/// Remove a Section Marker by ID.
+pub fn delete_marker(proj : Project, marker_id : Int) -> Project {
+  let markers : Array[Marker] = []
+  let mut i = 0
+  while i < proj.markers.length() {
+    if proj.markers[i].id != marker_id {
+      markers.push(proj.markers[i])
+    }
+    i += 1
+  }
+  let norm_t = normalize_tempos(clone_tempos(proj.tempos), proj.bpm)
+  Project::{
+    title: proj.title,
+    composer: proj.composer,
+    ppq: proj.ppq,
+    bpm: norm_t[0].bpm,
+    tempos: norm_t,
+    time_sig_num: proj.time_sig_num,
+    time_sig_den: proj.time_sig_den,
+    split_pitch: proj.split_pitch,
+    visual: proj.visual,
+    tracks: clone_tracks(proj.tracks),
+    regions: clone_regions(proj.regions),
+    notes: clone_notes(proj.notes),
+    controls: clone_controls(proj.controls),
+    markers: markers,
+    next_note_id: proj.next_note_id,
+    next_control_id: proj.next_control_id,
+    next_region_id: proj.next_region_id,
+    next_track_id: proj.next_track_id,
+    next_marker_id: proj.next_marker_id,
+  }
+}
+
+/// Find the tick of the next Section Marker strictly after `current_tick`.
+pub fn next_marker_tick(proj : Project, current_tick : Int) -> Option[Int] {
+  let mut best = -1
+  let mut i = 0
+  while i < proj.markers.length() {
+    let t = proj.markers[i].tick
+    if t > current_tick + 30 && (best < 0 || t < best) {
+      best = t
+    }
+    i += 1
+  }
+  if best >= 0 { Some(best) } else { None }
+}
+
+/// Find the tick of the previous Section Marker strictly before `current_tick`.
+pub fn prev_marker_tick(proj : Project, current_tick : Int) -> Option[Int] {
+  let mut best = -1
+  let mut i = 0
+  while i < proj.markers.length() {
+    let t = proj.markers[i].tick
+    if t < current_tick - 30 && t > best {
+      best = t
+    }
+    i += 1
+  }
+  if best >= 0 { Some(best) } else { None }
+}
+
+/// Compute Smart Tempo BPM from recent tap timestamps (seconds). Returns `None` with <2 valid taps.
+pub fn smart_tempo_from_taps(tap_times : Array[Double]) -> Option[Double] {
+  let n = tap_times.length()
+  if n < 2 { return None }
+  let mut sum = 0.0
+  let mut count = 0
+  let mut i = 1
+  while i < n {
+    let dt = tap_times[i] - tap_times[i - 1]
+    if dt >= 0.20 && dt <= 2.50 {
+      sum += dt
+      count += 1
+    }
+    i += 1
+  }
+  if count <= 0 { return None }
+  let avg_dt = sum / count.to_double()
+  let bpm = clamp_f((60.0 / avg_dt).round(), 30.0, 260.0)
+  Some(bpm)
+}
+
 

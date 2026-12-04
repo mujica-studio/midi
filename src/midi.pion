@@ -206,16 +206,36 @@ pub fn encode_smf(proj : Project) -> Array[Int] {
         })
         tpi += 1
       }
+      // Standard MIDI Section Markers (Meta 0x06)
+      let mut mi = 0
+      while mi < proj.markers.length() {
+        let m = proj.markers[mi]
+        evs.push(MidiEventRaw::{ tick: m.tick, order: 0, bytes: encode_meta_text(0x06, m.name) })
+        mi += 1
+      }
     }
 
-    // GM Bank MSB, Program Change, and Channel Volume at tick 0
+    // GM Bank MSB, Program Change, and default Channel Volume at tick 0 (unless CC7 lane owns it)
     let tr_ch = clamp_int(tr.channel, 0, 15)
     if tr.bank > 0 {
       evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xB0 | tr_ch, cc_bank_msb, clamp_int(tr.bank, 0, 127)] })
     }
     evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xC0 | tr_ch, clamp_int(tr.program, 0, 127)] })
-    let midi_vol = clamp_int((tr.volume * 100.0).round().to_int(), 0, 127)
-    evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xB0 | tr_ch, cc_volume, midi_vol] })
+    let mut has_cc7_lane = false
+    let mut check_ci = 0
+    while check_ci < proj.controls.length() {
+      let c = proj.controls[check_ci]
+      let belongs = c.track == tr.id || (ti == 0 && find_track(proj, c.track).is_none())
+      if belongs && c.controller == cc_volume {
+        has_cc7_lane = true
+        break
+      }
+      check_ci += 1
+    }
+    if !has_cc7_lane {
+      let midi_vol = clamp_int((tr.volume * 100.0).round().to_int(), 0, 127)
+      evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xB0 | tr_ch, cc_volume, midi_vol] })
+    }
 
     // ControlChange events for this track
     let mut ci = 0
@@ -312,11 +332,13 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
   let mut ts_den = 4
   let notes : Array[Note] = []
   let controls : Array[ControlEvent] = []
+  let markers : Array[Marker] = []
   let tracks : Array[Track] = []
   let regions : Array[Region] = []
   let mut next_nid = 1
   let mut next_cid = 1
   let mut next_rid = 1
+  let mut next_mid = 1
   let mut trk_idx = 0
 
   while trk_idx < ntrks && pos + 8 <= data.length() {
@@ -334,6 +356,9 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
     let mut trk_prog = 0
     let mut trk_vol = 1.0
     let mut saw_ch = false
+    let mut pending_cc7_val = -1
+    let mut pending_cc7_ch = 0
+    let mut cc7_auto_active = false
     let reg_id = next_rid
     let mut min_tick = 1000000000
     let mut max_tick = 0
@@ -369,6 +394,17 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
         } else if meta_type == 0x03 && mlen > 0 && p + mlen <= chunk_end {
           let decoded = decode_ascii_slice(data, p, mlen)
           if decoded.length() > 0 { trk_name = decoded }
+        } else if meta_type == 0x06 && mlen > 0 && p + mlen <= chunk_end {
+          let decoded = decode_ascii_slice(data, p, mlen)
+          if decoded.length() > 0 {
+            markers.push(Marker::{
+              id: next_mid,
+              tick: tick,
+              name: decoded,
+              color_idx: (next_mid - 1) % 8,
+            })
+            next_mid += 1
+          }
         }
         p += mlen
         running_status = 0
@@ -441,13 +477,42 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
           } else if kind == 0xB0 {
             if d1 == cc_bank_msb {
               trk_bank = d2
-            } else if d1 == cc_volume && tick == 0 {
-              trk_vol = clamp_f(d2.to_double() / 100.0, 0.0, 1.5)
-            } else if d1 == cc_sustain {
+            } else if d1 == cc_volume {
+              if tick == 0 && pending_cc7_val < 0 && !cc7_auto_active {
+                trk_vol = clamp_f(d2.to_double() / 100.0, 0.0, 1.5)
+                pending_cc7_val = d2
+                pending_cc7_ch = ch
+              } else {
+                if !cc7_auto_active && pending_cc7_val >= 0 {
+                  controls.push(ControlEvent::{
+                    id: next_cid,
+                    tick: 0,
+                    controller: cc_volume,
+                    value: pending_cc7_val,
+                    channel: pending_cc7_ch,
+                    track: trk_idx,
+                    region_id: reg_id,
+                  })
+                  next_cid += 1
+                  trk_vol = 1.0
+                  cc7_auto_active = true
+                }
+                controls.push(ControlEvent::{
+                  id: next_cid,
+                  tick: tick,
+                  controller: cc_volume,
+                  value: d2,
+                  channel: ch,
+                  track: trk_idx,
+                  region_id: reg_id,
+                })
+                next_cid += 1
+              }
+            } else if d1 == cc_sustain || d1 == cc_pan || d1 == cc_expression {
               controls.push(ControlEvent::{
                 id: next_cid,
                 tick: tick,
-                controller: cc_sustain,
+                controller: d1,
                 value: d2,
                 channel: ch,
                 track: trk_idx,
@@ -518,10 +583,12 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
     regions: regions,
     notes: notes,
     controls: controls,
+    markers: if markers.length() > 0 { markers } else { [Marker::{ id: 1, tick: 0, name: "Start", color_idx: 0 }] },
     next_note_id: next_nid,
     next_control_id: next_cid,
     next_region_id: next_rid,
     next_track_id: tracks.length(),
+    next_marker_id: if markers.length() > 0 { next_mid } else { 2 },
   })
 }
 

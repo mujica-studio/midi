@@ -159,11 +159,37 @@ pub fn collect_step_events(
     }
   }
 
-  // First-class ControlChange events (e.g. CC 64 Sustain with 0..127 values)
+  // Continuous smooth interpolation for Volume (CC7), Pan (CC10), Expression (CC11) automation lanes
+  let prev_tick = project_secs_to_tick(proj, prev_secs)
+  let next_tick = project_secs_to_tick(proj, next_secs)
+  let mut ti = 0
+  while ti < proj.tracks.length() {
+    let tr = proj.tracks[ti]
+    if is_track_audible(proj, tr.id) {
+      let ccs = [cc_volume, cc_pan, cc_expression]
+      let defs = [100, 64, 127]
+      let mut k = 0
+      while k < 3 {
+        let cc = ccs[k]
+        let pts = automation_points_for(proj, tr.id, cc)
+        if pts.length() > 0 {
+          let v_prev = automation_value_at(proj, tr.id, cc, prev_tick, defs[k])
+          let v_next = automation_value_at(proj, tr.id, cc, next_tick, defs[k])
+          if include_start || v_next != v_prev {
+            events.push(SynthEvent::ControlChange(tr.channel, cc, v_next))
+          }
+        }
+        k += 1
+      }
+    }
+    ti += 1
+  }
+
+  // First-class discrete ControlChange events (e.g. CC 64 Sustain with 0..127 values)
   let mut ci = 0
   while ci < proj.controls.length() {
     let c = proj.controls[ci]
-    if is_track_audible(proj, c.track) {
+    if is_track_audible(proj, c.track) && c.controller != cc_volume && c.controller != cc_pan && c.controller != cc_expression {
       let tc = project_tick_to_secs(proj, c.tick)
       let hit = if include_start {
         tc >= prev_secs && tc <= next_secs
@@ -177,7 +203,7 @@ pub fn collect_step_events(
     ci += 1
   }
 
-  // Notes across audible tracks (scaled by track volume)
+  // Notes across audible tracks (scaled by track volume + CC7/CC11 automation curves)
   let mut i = 0
   while i < proj.notes.length() {
     let n = proj.notes[i]
@@ -192,7 +218,9 @@ pub fn collect_step_events(
         Some(tr) => tr.volume
         None => 1.0
       }
-      let scaled_vel = clamp_int((n.velocity.to_double() * vol_scale).round().to_int(), 1, 127)
+      let expr_auto = automation_value_at(proj, n.track, cc_expression, n.start_tick, 127).to_double() / 127.0
+      let vol_auto = automation_value_at(proj, n.track, cc_volume, n.start_tick, 100).to_double() / 100.0
+      let scaled_vel = clamp_int((n.velocity.to_double() * vol_scale * expr_auto * vol_auto).round().to_int(), 1, 127)
       let hit_start = if include_start {
         t0 >= prev_secs && t0 <= next_secs
       } else {

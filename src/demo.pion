@@ -29,10 +29,11 @@ fn push_note(
   })
 }
 
-fn push_sustain(
+fn push_control(
   controls : Array[ControlEvent],
   next_cid : Array[Int],
   tick : Int,
+  controller : Int,
   value : Int,
   track : Int,
   region_id : Int,
@@ -42,12 +43,23 @@ fn push_sustain(
   controls.push(ControlEvent::{
     id: id,
     tick: tick,
-    controller: cc_sustain,
+    controller: controller,
     value: value,
     channel: track,
     track: track,
     region_id: region_id,
   })
+}
+
+fn push_sustain(
+  controls : Array[ControlEvent],
+  next_cid : Array[Int],
+  tick : Int,
+  value : Int,
+  track : Int,
+  region_id : Int,
+) -> Unit {
+  push_control(controls, next_cid, tick, cc_sustain, value, track, region_id)
 }
 
 /// Demo 0: "Nocturne in E-flat" — lyrical cantabile melody over flowing LH arpeggios
@@ -149,6 +161,22 @@ pub fn demo_nocturne() -> Project {
     TempoPoint::{ tick: 8 * ppq * 4, bpm: 74.0 },
   ]
 
+  // Seed subtle expressive CC7 Volume & CC11 Expression dynamics curves
+  push_control(controls, next_cid, 0, cc_volume, 92, 0, 1)
+  push_control(controls, next_cid, 2 * ppq * 4, cc_volume, 108, 0, 1)
+  push_control(controls, next_cid, 4 * ppq * 4, cc_volume, 118, 0, 3)
+  push_control(controls, next_cid, 6 * ppq * 4, cc_volume, 104, 0, 3)
+  push_control(controls, next_cid, 8 * ppq * 4, cc_volume, 86, 0, 3)
+
+  push_control(controls, next_cid, 0, cc_volume, 82, 1, 2)
+  push_control(controls, next_cid, 4 * ppq * 4, cc_volume, 98, 1, 4)
+  push_control(controls, next_cid, 8 * ppq * 4, cc_volume, 76, 1, 4)
+
+  push_control(controls, next_cid, 0, cc_expression, 96, 0, 1)
+  push_control(controls, next_cid, 3 * ppq * 4, cc_expression, 122, 0, 1)
+  push_control(controls, next_cid, 5 * ppq * 4, cc_expression, 127, 0, 3)
+  push_control(controls, next_cid, 8 * ppq * 4, cc_expression, 90, 0, 3)
+
   Project::{
     title: "Nocturne in E-flat",
     composer: "Demo Concert Study",
@@ -171,10 +199,17 @@ pub fn demo_nocturne() -> Project {
     ],
     notes: notes,
     controls: controls,
+    markers: [
+      Marker::{ id: 1, tick: 0, name: "Intro", color_idx: 0 },
+      Marker::{ id: 2, tick: 2 * ppq * 4, name: "Theme A", color_idx: 2 },
+      Marker::{ id: 3, tick: 4 * ppq * 4, name: "Bloom", color_idx: 3 },
+      Marker::{ id: 4, tick: 8 * ppq * 4, name: "Coda", color_idx: 1 },
+    ],
     next_note_id: next_id[0],
     next_control_id: next_cid[0],
     next_region_id: 5,
     next_track_id: 2,
+    next_marker_id: 5,
   }
 }
 
@@ -264,10 +299,16 @@ pub fn demo_moonlight() -> Project {
     ],
     notes: notes,
     controls: controls,
+    markers: [
+      Marker::{ id: 1, tick: 0, name: "Adagio", color_idx: 5 },
+      Marker::{ id: 2, tick: 3 * ppq * 4, name: "Melody", color_idx: 3 },
+      Marker::{ id: 3, tick: 6 * ppq * 4, name: "Resolution", color_idx: 1 },
+    ],
     next_note_id: next_id[0],
     next_control_id: next_cid[0],
     next_region_id: 3,
     next_track_id: 2,
+    next_marker_id: 4,
   }
 }
 
@@ -334,10 +375,15 @@ pub fn demo_waterfall() -> Project {
     ],
     notes: notes,
     controls: controls,
+    markers: [
+      Marker::{ id: 1, tick: 0, name: "Cascade I", color_idx: 0 },
+      Marker::{ id: 2, tick: 4 * ppq * 4, name: "Cascade II", color_idx: 4 },
+    ],
     next_note_id: next_id[0],
     next_control_id: next_cid[0],
     next_region_id: 3,
     next_track_id: 2,
+    next_marker_id: 3,
   }
 }
 

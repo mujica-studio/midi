@@ -178,6 +178,16 @@ pub fn encode_project_json(proj : Project) -> String {
     sb.write_string("[\{c.id},\{c.tick},\{c.controller},\{c.value},\{c.channel},\{c.track},\{c.region_id}]")
     i += 1
   }
+  sb.write_string("],")
+  // Markers: [[id, tick, name, color_idx], ...]
+  sb.write_string("\"markers\":[")
+  i = 0
+  while i < proj.markers.length() {
+    if i > 0 { sb.write_char(',') }
+    let m = proj.markers[i]
+    sb.write_string("[\{m.id},\{m.tick},\{json_escape(m.name)},\{m.color_idx}]")
+    i += 1
+  }
   sb.write_string("]}")
   sb.to_string()
 }
@@ -383,10 +393,12 @@ pub fn decode_project_json(raw : String) -> Option[Project] {
   let regions : Array[Region] = []
   let notes : Array[Note] = []
   let controls : Array[ControlEvent] = []
+  let markers : Array[Marker] = []
   let mut max_nid = 0
   let mut max_cid = 0
   let mut max_rid = 0
   let mut max_tid = -1
+  let mut max_mid = 0
 
   while r.peek() != 125 && r.peek() != -1 {
     let key = match r.read_string() { Some(k) => k; None => return None }
@@ -538,6 +550,24 @@ pub fn decode_project_json(raw : String) -> Option[Project] {
         let _ = r.expect_char(44)
       }
       let _ = r.expect_char(93)
+    } else if key == "markers" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let id = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+        let tick = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let name = r.read_string().unwrap_or("Section"); let _ = r.expect_char(44)
+        let col = r.read_int().unwrap_or(0)
+        let _ = r.expect_char(93)
+        if id > max_mid { max_mid = id }
+        markers.push(Marker::{
+          id: id,
+          tick: if tick < 0 { 0 } else { tick },
+          name: name,
+          color_idx: ((col % 8) + 8) % 8,
+        })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
     } else {
       r.skip_value()
     }
@@ -563,9 +593,11 @@ pub fn decode_project_json(raw : String) -> Option[Project] {
     regions: regions,
     notes: notes,
     controls: controls,
+    markers: markers,
     next_note_id: max_nid + 1,
     next_control_id: max_cid + 1,
     next_region_id: max_rid + 1,
     next_track_id: max_tid + 1,
+    next_marker_id: max_mid + 1,
   })
 }

@@ -231,3 +231,45 @@ test "v0.5.0 deep Piano Roll ops: split, duplicate, legato, scale velocity, huma
   debug_assert(p10.notes[0].pitch == 60 && p10.notes[1].pitch == 64 && p10.notes[2].pitch == 67, "C-E-G pitches")
 }
 
+test "v0.6.0 automation lanes, section markers, smart tempo taps, and markers JSON round-trip" {
+  let base = demo_nocturne()
+  debug_assert(base.markers.length() == 4, "nocturne ships with 4 section markers")
+  let p1 = clear_track_automation(base, 0, cc_volume)
+  debug_assert(automation_points_for(p1, 0, cc_volume).length() == 0, "clear removes track cc7")
+  debug_assert(automation_value_at(p1, 0, cc_volume, 960, 100) == 100, "empty lane returns default")
+
+  let p2 = set_automation_point(p1, 0, cc_volume, 0, 40)
+  let p3 = set_automation_point(p2, 0, cc_volume, 1920, 120)
+  debug_assert(automation_value_at(p3, 0, cc_volume, 960, 100) == 80, "linear interpolation midpoint = 80")
+  debug_assert(automation_value_at(p3, 0, cc_volume, 480, 100) == 60, "linear interpolation quarter = 60")
+
+  // Upsert within +/-45 ticks replaces point instead of duplicating
+  let p4 = set_automation_point(p3, 0, cc_volume, 1930, 110)
+  debug_assert(automation_points_for(p4, 0, cc_volume).length() == 2, "nearby automation point merges")
+  debug_assert(automation_value_at(p4, 0, cc_volume, 1930, 100) == 110, "merged value updated")
+
+  // Marker add/navigate/delete + JSON persistence
+  let p5 = add_marker(p4, 1920, "Bridge", 4)
+  debug_assert(p5.markers.length() == 5, "added Bridge marker")
+  debug_assert(next_marker_tick(p5, 0) == Some(1920), "next marker from 0 is Bridge at 1920")
+  debug_assert(prev_marker_tick(p5, 2500) == Some(1920), "prev marker before 2500 is Bridge at 1920")
+
+  let encoded = encode_project_json(p5)
+  match decode_project_json(encoded) {
+    Some(p6) => {
+      debug_assert(p6.markers.length() == 5, "JSON round-trips all 5 markers")
+      debug_assert(p6.markers[1].name == "Bridge" && p6.markers[1].tick == 1920, "Bridge marker preserved")
+    }
+    None => debug_assert(false, "decode_project_json must preserve markers")
+  }
+
+  let p7 = delete_marker(p5, p5.markers[1].id)
+  debug_assert(p7.markers.length() == 4, "delete_marker removes target")
+
+  // Smart Tempo tap BPM (0.5s intervals -> 120 BPM)
+  match smart_tempo_from_taps([1.0, 1.5, 2.0, 2.5]) {
+    Some(bpm) => debug_assert((bpm - 120.0).abs() < 0.5, "0.5s taps yield 120 BPM")
+    None => debug_assert(false, "smart_tempo_from_taps must compute BPM")
+  }
+}
+
