@@ -546,6 +546,7 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
       bank: trk_bank,
       program: trk_prog,
       default_hand: hand_hint,
+      plugins: [],
     })
 
     if trk_note_count > 0 {

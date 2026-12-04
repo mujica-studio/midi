@@ -273,3 +273,28 @@ test "v0.6.0 automation lanes, section markers, smart tempo taps, and markers JS
   }
 }
 
+test "v0.7.0 per-track VST plugin rack add/bypass/remove and JSON persistence" {
+  let base = demo_nocturne()
+  debug_assert(project_next_free_engine_slot(base) == 1, "slot 1 is first free VST slot")
+  let p1 = project_add_track_plugin(base, 0, "Vital", "/vst3/Vital.vst3", "vst3", 1)
+  debug_assert(p1.tracks[0].plugins.length() == 1, "added Vital to track 0")
+  debug_assert(project_next_free_engine_slot(p1) == 2, "slot 2 is next free VST slot")
+  let p2 = project_add_track_plugin(p1, 0, "ValhallaRoom", "/vst3/ValhallaRoom.vst3", "vst3", 2)
+  let p3 = project_toggle_track_plugin_bypass(p2, 0, 1)
+  debug_assert(p3.tracks[0].plugins.length() == 2, "track 0 has 2 plugins")
+  debug_assert(!p3.tracks[0].plugins[0].bypassed && p3.tracks[0].plugins[1].bypassed, "slot 1 bypassed")
+
+  let encoded = encode_project_json(p3)
+  match decode_project_json(encoded) {
+    Some(decoded) => {
+      debug_assert(decoded.tracks[0].plugins.length() == 2, "JSON round-trips track 0 plugin rack")
+      debug_assert(decoded.tracks[0].plugins[0].name == "Vital" && decoded.tracks[0].plugins[0].slot_idx == 1, "slot 0 preserved")
+      debug_assert(decoded.tracks[0].plugins[1].name == "ValhallaRoom" && decoded.tracks[0].plugins[1].bypassed, "slot 1 bypass preserved")
+    }
+    None => debug_assert(false, "decode_project_json must preserve plugins")
+  }
+
+  let p4 = project_remove_track_plugin(p3, 0, 0)
+  debug_assert(p4.tracks[0].plugins.length() == 1 && p4.tracks[0].plugins[0].name == "ValhallaRoom", "removed slot 0")
+}
+

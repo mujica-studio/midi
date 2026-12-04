@@ -533,20 +533,20 @@ fn map_track(proj : Project, track_id : Int, f : (Track) -> Track) -> Project {
 
 pub fn toggle_track_mute(proj : Project, track_id : Int) -> Project {
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: !t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: !t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand, plugins: clone_plugin_slots(t.plugins) }
   })
 }
 
 pub fn toggle_track_solo(proj : Project, track_id : Int) -> Project {
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: !t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: !t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand, plugins: clone_plugin_slots(t.plugins) }
   })
 }
 
 pub fn set_track_volume(proj : Project, track_id : Int, volume : Double) -> Project {
   let v = clamp_f(volume, 0.0, 1.5)
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: v, bank: t.bank, program: t.program, default_hand: t.default_hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: v, bank: t.bank, program: t.program, default_hand: t.default_hand, plugins: clone_plugin_slots(t.plugins) }
   })
 }
 
@@ -554,20 +554,125 @@ pub fn set_track_program(proj : Project, track_id : Int, bank : Int, program : I
   let b = clamp_int(bank, 0, 127)
   let p = clamp_int(program, 0, 127)
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: b, program: p, default_hand: t.default_hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: b, program: p, default_hand: t.default_hand, plugins: clone_plugin_slots(t.plugins) }
   })
 }
 
 pub fn set_track_channel(proj : Project, track_id : Int, channel : Int) -> Project {
   let ch = clamp_int(channel, 0, 15)
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: ch, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: ch, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand, plugins: clone_plugin_slots(t.plugins) }
   })
 }
 
 pub fn set_track_hand(proj : Project, track_id : Int, hand : Option[Hand]) -> Project {
   map_track(proj, track_id, fn(t) {
-    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: hand }
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: hand, plugins: clone_plugin_slots(t.plugins) }
+  })
+}
+
+/// Find the lowest unused native engine slot index in 1..31 (slot 0 stays reserved for built-in/SF2).
+pub fn project_next_free_engine_slot(proj : Project) -> Int {
+  let mut candidate = 1
+  while candidate < 32 {
+    let mut used = false
+    let mut ti = 0
+    while ti < proj.tracks.length() {
+      let plugs = proj.tracks[ti].plugins
+      let mut pi = 0
+      while pi < plugs.length() {
+        if plugs[pi].slot_idx == candidate {
+          used = true
+          break
+        }
+        pi += 1
+      }
+      if used { break }
+      ti += 1
+    }
+    if !used { return candidate }
+    candidate += 1
+  }
+  1
+}
+
+/// Add a plugin slot (up to 4 per track) to `track_id`'s rack; if the same path exists, un-bypass it.
+pub fn project_add_track_plugin(
+  proj : Project,
+  track_id : Int,
+  name : String,
+  path : String,
+  format : String,
+  slot_idx : Int,
+) -> Project {
+  let safe_slot = clamp_int(slot_idx, 0, 31)
+  map_track(proj, track_id, fn(t) {
+    let next : Array[PluginSlot] = []
+    let mut found = false
+    let mut i = 0
+    while i < t.plugins.length() {
+      let p = t.plugins[i]
+      if p.path == path && p.name == name {
+        next.push(PluginSlot::{
+          name: p.name, path: p.path, format: p.format, bypassed: false, slot_idx: p.slot_idx,
+        })
+        found = true
+      } else {
+        next.push(p)
+      }
+      i += 1
+    }
+    if !found && next.length() < 4 {
+      next.push(PluginSlot::{
+        name: name, path: path, format: format, bypassed: false, slot_idx: safe_slot,
+      })
+    }
+    Track::{
+      id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel,
+      muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank,
+      program: t.program, default_hand: t.default_hand, plugins: next,
+    }
+  })
+}
+
+/// Toggle bypass state on a track's plugin rack slot at index `rack_idx`.
+pub fn project_toggle_track_plugin_bypass(proj : Project, track_id : Int, rack_idx : Int) -> Project {
+  map_track(proj, track_id, fn(t) {
+    let next : Array[PluginSlot] = []
+    let mut i = 0
+    while i < t.plugins.length() {
+      let p = t.plugins[i]
+      if i == rack_idx {
+        next.push(PluginSlot::{
+          name: p.name, path: p.path, format: p.format, bypassed: !p.bypassed, slot_idx: p.slot_idx,
+        })
+      } else {
+        next.push(p)
+      }
+      i += 1
+    }
+    Track::{
+      id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel,
+      muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank,
+      program: t.program, default_hand: t.default_hand, plugins: next,
+    }
+  })
+}
+
+/// Remove a plugin slot at index `rack_idx` from a track's plugin rack.
+pub fn project_remove_track_plugin(proj : Project, track_id : Int, rack_idx : Int) -> Project {
+  map_track(proj, track_id, fn(t) {
+    let next : Array[PluginSlot] = []
+    let mut i = 0
+    while i < t.plugins.length() {
+      if i != rack_idx { next.push(t.plugins[i]) }
+      i += 1
+    }
+    Track::{
+      id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel,
+      muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank,
+      program: t.program, default_hand: t.default_hand, plugins: next,
+    }
   })
 }
 

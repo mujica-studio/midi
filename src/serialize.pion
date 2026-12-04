@@ -188,6 +188,24 @@ pub fn encode_project_json(proj : Project) -> String {
     sb.write_string("[\{m.id},\{m.tick},\{json_escape(m.name)},\{m.color_idx}]")
     i += 1
   }
+  sb.write_string("],")
+  // Track plugins: [[track_id, name, path, format, bypassed(0/1), slot_idx], ...]
+  sb.write_string("\"plugins\":[")
+  let mut p_first = true
+  i = 0
+  while i < proj.tracks.length() {
+    let tr = proj.tracks[i]
+    let mut pi = 0
+    while pi < tr.plugins.length() {
+      if !p_first { sb.write_char(',') }
+      p_first = false
+      let ps = tr.plugins[pi]
+      let bp = if ps.bypassed { 1 } else { 0 }
+      sb.write_string("[\{tr.id},\{json_escape(ps.name)},\{json_escape(ps.path)},\{json_escape(ps.format)},\{bp},\{ps.slot_idx}]")
+      pi += 1
+    }
+    i += 1
+  }
   sb.write_string("]}")
   sb.to_string()
 }
@@ -472,6 +490,7 @@ pub fn decode_project_json(raw : String) -> Option[Project] {
           bank: bank,
           program: prog,
           default_hand: h,
+          plugins: [],
         })
         let _ = r.expect_char(44)
       }
@@ -565,6 +584,29 @@ pub fn decode_project_json(raw : String) -> Option[Project] {
           name: name,
           color_idx: ((col % 8) + 8) % 8,
         })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else if key == "plugins" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let tid = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let pname = r.read_string().unwrap_or("Plugin"); let _ = r.expect_char(44)
+        let ppath = r.read_string().unwrap_or(""); let _ = r.expect_char(44)
+        let pfmt = r.read_string().unwrap_or("vst3"); let _ = r.expect_char(44)
+        let pbyp = r.read_int().unwrap_or(0) != 0; let _ = r.expect_char(44)
+        let pslot = clamp_int(r.read_int().unwrap_or(1), 0, 31)
+        let _ = r.expect_char(93)
+        let mut ti = 0
+        while ti < tracks.length() {
+          if tracks[ti].id == tid {
+            tracks[ti].plugins.push(PluginSlot::{
+              name: pname, path: ppath, format: pfmt, bypassed: pbyp, slot_idx: pslot,
+            })
+            break
+          }
+          ti += 1
+        }
         let _ = r.expect_char(44)
       }
       let _ = r.expect_char(93)
