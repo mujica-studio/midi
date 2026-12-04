@@ -1,13 +1,16 @@
-// Pure project editing commands with snapshot Undo/Redo stack.
+// Complete pure project editing commands & Undo/Redo history (with drag preview/commit).
+// Aligned with Surf's surf-core/src/edit.rs: notes, CC64 controls, tracks, regions,
+// tempo curves, hand/voice annotations, quantization, and visual config.
 
 pub struct EditorHistory {
   pub undo_stack : Array[Project]
   pub redo_stack : Array[Project]
   pub max_depth : Int
+  pub mut preview_base : Option[Project]
 }
 
 pub fn EditorHistory::new(max_depth~ : Int = 64) -> EditorHistory {
-  EditorHistory::{ undo_stack: [], redo_stack: [], max_depth: max_depth }
+  EditorHistory::{ undo_stack: [], redo_stack: [], max_depth: max_depth, preview_base: None }
 }
 
 pub fn EditorHistory::can_undo(self : EditorHistory) -> Bool {
@@ -19,13 +22,12 @@ pub fn EditorHistory::can_redo(self : EditorHistory) -> Bool {
 }
 
 pub fn EditorHistory::push_undo(self : EditorHistory, snapshot : Project) -> Unit {
+  self.preview_base = None
   self.undo_stack.push(clone_project(snapshot))
-  // Clear redo on new edit
   while self.redo_stack.length() > 0 {
     let _ = self.redo_stack.pop()
   }
   if self.undo_stack.length() > self.max_depth {
-    // Drop oldest
     let mut i = 0
     while i + 1 < self.undo_stack.length() {
       self.undo_stack[i] = self.undo_stack[i + 1]
@@ -35,7 +37,27 @@ pub fn EditorHistory::push_undo(self : EditorHistory, snapshot : Project) -> Uni
   }
 }
 
+/// Begin or continue an interactive drag preview without stacking intermediate undo steps.
+pub fn EditorHistory::begin_preview(self : EditorHistory, current : Project) -> Unit {
+  match self.preview_base {
+    None => self.preview_base = Some(clone_project(current))
+    Some(_) => ()
+  }
+}
+
+/// Seal an interactive drag preview as a single undo step on pointer-up.
+pub fn EditorHistory::commit_preview(self : EditorHistory) -> Unit {
+  match self.preview_base {
+    Some(base) => {
+      self.preview_base = None
+      self.push_undo(base)
+    }
+    None => ()
+  }
+}
+
 pub fn EditorHistory::undo(self : EditorHistory, current : Project) -> Option[Project] {
+  self.preview_base = None
   match self.undo_stack.pop() {
     Some(prev) => {
       self.redo_stack.push(clone_project(current))
@@ -46,12 +68,58 @@ pub fn EditorHistory::undo(self : EditorHistory, current : Project) -> Option[Pr
 }
 
 pub fn EditorHistory::redo(self : EditorHistory, current : Project) -> Option[Project] {
+  self.preview_base = None
   match self.redo_stack.pop() {
     Some(next) => {
       self.undo_stack.push(clone_project(current))
       Some(next)
     }
     None => None
+  }
+}
+
+fn id_in_list(id : Int, ids : Array[Int]) -> Bool {
+  let mut i = 0
+  while i < ids.length() {
+    if ids[i] == id { return true }
+    i += 1
+  }
+  false
+}
+
+fn rebuild_project(
+  proj : Project,
+  tempos : Array[TempoPoint],
+  tracks : Array[Track],
+  regions : Array[Region],
+  notes : Array[Note],
+  controls : Array[ControlEvent],
+  visual : VisualConfig,
+  split_pitch : Int,
+  next_note_id : Int,
+  next_control_id : Int,
+  next_region_id : Int,
+  next_track_id : Int,
+) -> Project {
+  let norm_t = normalize_tempos(tempos, proj.bpm)
+  Project::{
+    title: proj.title,
+    composer: proj.composer,
+    ppq: proj.ppq,
+    bpm: norm_t[0].bpm,
+    tempos: norm_t,
+    time_sig_num: proj.time_sig_num,
+    time_sig_den: proj.time_sig_den,
+    split_pitch: split_pitch,
+    visual: visual,
+    tracks: tracks,
+    regions: regions,
+    notes: notes,
+    controls: controls,
+    next_note_id: next_note_id,
+    next_control_id: next_control_id,
+    next_region_id: next_region_id,
+    next_track_id: next_track_id,
   }
 }
 
@@ -68,6 +136,19 @@ pub fn add_note_to_project(
   let safe_start = if start_tick < 0 { 0 } else { start_tick }
   let safe_dur = if duration_ticks < 30 { 30 } else { duration_ticks }
   let safe_vel = clamp_int(velocity, 1, 127)
+  let ch = match find_track(out, track) {
+    Some(tr) => tr.channel
+    None => 0
+  }
+  let mut reg_id = 0
+  let mut ri = 0
+  while ri < out.regions.length() {
+    if out.regions[ri].track_id == track {
+      reg_id = out.regions[ri].id
+      break
+    }
+    ri += 1
+  }
   let id = out.next_note_id
   out.notes.push(Note::{
     id: id,
@@ -75,42 +156,172 @@ pub fn add_note_to_project(
     start_tick: safe_start,
     duration_ticks: safe_dur,
     velocity: safe_vel,
-    channel: 0,
+    channel: ch,
     track: track,
+    region_id: reg_id,
+    hand: None,
+    voice: 0,
   })
-  Project::{
-    title: out.title,
-    composer: out.composer,
-    ppq: out.ppq,
-    bpm: out.bpm,
-    split_pitch: out.split_pitch,
-    tracks: out.tracks,
-    notes: out.notes,
-    sustain: out.sustain,
-    next_note_id: id + 1,
-  }
+  rebuild_project(
+    out, out.tempos, out.tracks, out.regions, out.notes, out.controls,
+    out.visual, out.split_pitch, id + 1, out.next_control_id, out.next_region_id, out.next_track_id,
+  )
 }
 
 pub fn delete_note_by_id(proj : Project, note_id : Int) -> Project {
+  delete_notes_by_ids(proj, [note_id])
+}
+
+pub fn delete_notes_by_ids(proj : Project, ids : Array[Int]) -> Project {
   let filtered : Array[Note] = []
   let mut i = 0
   while i < proj.notes.length() {
-    if proj.notes[i].id != note_id {
+    if !id_in_list(proj.notes[i].id, ids) {
       filtered.push(proj.notes[i])
     }
     i += 1
   }
-  Project::{
-    title: proj.title,
-    composer: proj.composer,
-    ppq: proj.ppq,
-    bpm: proj.bpm,
-    split_pitch: proj.split_pitch,
-    tracks: clone_tracks(proj.tracks),
-    notes: filtered,
-    sustain: clone_sustain(proj.sustain),
-    next_note_id: proj.next_note_id,
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    filtered, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn move_notes(proj : Project, ids : Array[Int], delta_ticks : Int, delta_pitch : Int) -> Project {
+  let next : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      let st = if n.start_tick + delta_ticks < 0 { 0 } else { n.start_tick + delta_ticks }
+      next.push(Note::{
+        id: n.id,
+        pitch: clamp_int(n.pitch + delta_pitch, 21, 108),
+        start_tick: st,
+        duration_ticks: n.duration_ticks,
+        velocity: n.velocity,
+        channel: n.channel,
+        track: n.track,
+        region_id: n.region_id,
+        hand: n.hand,
+        voice: n.voice,
+      })
+    } else {
+      next.push(n)
+    }
+    i += 1
   }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn resize_notes(proj : Project, ids : Array[Int], delta_ticks : Int, min_ticks : Int) -> Project {
+  let floor_min = if min_ticks < 15 { 15 } else { min_ticks }
+  let next : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      let effective_min = if n.duration_ticks < floor_min { n.duration_ticks } else { floor_min }
+      let raw = n.duration_ticks + delta_ticks
+      let dur = if raw < effective_min { effective_min } else { raw }
+      next.push(Note::{
+        id: n.id,
+        pitch: n.pitch,
+        start_tick: n.start_tick,
+        duration_ticks: dur,
+        velocity: n.velocity,
+        channel: n.channel,
+        track: n.track,
+        region_id: n.region_id,
+        hand: n.hand,
+        voice: n.voice,
+      })
+    } else {
+      next.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn set_notes_velocity(proj : Project, ids : Array[Int], velocity : Int) -> Project {
+  let v = clamp_int(velocity, 1, 127)
+  let next : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      next.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: v, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      next.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn set_notes_hand(proj : Project, ids : Array[Int], hand : Option[Hand]) -> Project {
+  let next : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      next.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: hand, voice: n.voice,
+      })
+    } else {
+      next.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn set_notes_voice(proj : Project, ids : Array[Int], voice : Int) -> Project {
+  let v = clamp_int(voice, 0, 4)
+  let next : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      next.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: v,
+      })
+    } else {
+      next.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
 }
 
 pub fn transpose_project(proj : Project, semitones : Int) -> Project {
@@ -126,104 +337,480 @@ pub fn transpose_project(proj : Project, semitones : Int) -> Project {
       velocity: n.velocity,
       channel: n.channel,
       track: n.track,
+      region_id: n.region_id,
+      hand: n.hand,
+      voice: n.voice,
     })
     i += 1
   }
-  Project::{
-    title: proj.title,
-    composer: proj.composer,
-    ppq: proj.ppq,
-    bpm: proj.bpm,
-    split_pitch: proj.split_pitch,
-    tracks: clone_tracks(proj.tracks),
-    notes: next_notes,
-    sustain: clone_sustain(proj.sustain),
-    next_note_id: proj.next_note_id,
-  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next_notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
 }
 
-pub fn quantize_project(proj : Project, grid_ticks : Int) -> Project {
+pub fn quantize_notes(proj : Project, ids : Array[Int], grid_ticks : Int, strength : Double) -> Project {
   let g = if grid_ticks <= 0 { proj.ppq / 4 } else { grid_ticks }
+  let s = clamp_f(strength, 0.0, 1.0)
+  let all = ids.length() == 0
   let next_notes : Array[Note] = []
   let mut i = 0
   while i < proj.notes.length() {
     let n = proj.notes[i]
-    let snapped = ((n.start_tick + g / 2) / g) * g
-    next_notes.push(Note::{
-      id: n.id,
-      pitch: n.pitch,
-      start_tick: snapped,
-      duration_ticks: n.duration_ticks,
-      velocity: n.velocity,
-      channel: n.channel,
-      track: n.track,
-    })
-    i += 1
-  }
-  Project::{
-    title: proj.title,
-    composer: proj.composer,
-    ppq: proj.ppq,
-    bpm: proj.bpm,
-    split_pitch: proj.split_pitch,
-    tracks: clone_tracks(proj.tracks),
-    notes: next_notes,
-    sustain: clone_sustain(proj.sustain),
-    next_note_id: proj.next_note_id,
-  }
-}
-
-pub fn set_project_bpm(proj : Project, bpm : Double) -> Project {
-  let out = clone_project(proj)
-  Project::{
-    title: out.title,
-    composer: out.composer,
-    ppq: out.ppq,
-    bpm: clamp_f(bpm, 30.0, 240.0),
-    split_pitch: out.split_pitch,
-    tracks: out.tracks,
-    notes: out.notes,
-    sustain: out.sustain,
-    next_note_id: out.next_note_id,
-  }
-}
-
-pub fn set_project_split(proj : Project, split_pitch : Int) -> Project {
-  let out = clone_project(proj)
-  Project::{
-    title: out.title,
-    composer: out.composer,
-    ppq: out.ppq,
-    bpm: out.bpm,
-    split_pitch: clamp_int(split_pitch, 36, 84),
-    tracks: out.tracks,
-    notes: out.notes,
-    sustain: out.sustain,
-    next_note_id: out.next_note_id,
-  }
-}
-
-pub fn toggle_track_mute(proj : Project, track_id : Int) -> Project {
-  let next_tracks : Array[Track] = []
-  let mut i = 0
-  while i < proj.tracks.length() {
-    let t = proj.tracks[i]
-    if t.id == track_id {
-      next_tracks.push(Track::{ id: t.id, name: t.name, muted: !t.muted, solo: t.solo })
+    if all || id_in_list(n.id, ids) {
+      let target = ((n.start_tick + g / 2) / g) * g
+      let blended = n.start_tick.to_double() + (target - n.start_tick).to_double() * s
+      let snapped = if blended < 0.0 { 0 } else { blended.round().to_int() }
+      next_notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: snapped, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
     } else {
-      next_tracks.push(t)
+      next_notes.push(n)
     }
     i += 1
   }
-  Project::{
-    title: proj.title,
-    composer: proj.composer,
-    ppq: proj.ppq,
-    bpm: proj.bpm,
-    split_pitch: proj.split_pitch,
-    tracks: next_tracks,
-    notes: clone_notes(proj.notes),
-    sustain: clone_sustain(proj.sustain),
-    next_note_id: proj.next_note_id,
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    next_notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn quantize_project(proj : Project, grid_ticks : Int) -> Project {
+  quantize_notes(proj, [], grid_ticks, 1.0)
+}
+
+// --- First-class ControlEvent (CC 64 Sustain) operations ---
+
+pub fn add_control_event(
+  proj : Project,
+  tick : Int,
+  controller : Int,
+  value : Int,
+  track : Int,
+) -> Project {
+  let controls = clone_controls(proj.controls)
+  let ch = match find_track(proj, track) {
+    Some(tr) => tr.channel
+    None => 0
   }
+  let safe_tick = if tick < 0 { 0 } else { tick }
+  let cid = proj.next_control_id
+  controls.push(ControlEvent::{
+    id: cid,
+    tick: safe_tick,
+    controller: clamp_int(controller, 0, 127),
+    value: clamp_int(value, 0, 127),
+    channel: ch,
+    track: track,
+    region_id: 0,
+  })
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+    proj.next_note_id, cid + 1, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+/// Insert or replace a CC 64 sustain point near `tick` (within `tolerance_ticks`).
+pub fn set_sustain_point(proj : Project, tick : Int, value : Int, track : Int, tolerance_ticks~ : Int = 60) -> Project {
+  let safe_tick = if tick < 0 { 0 } else { tick }
+  let safe_val = clamp_int(value, 0, 127)
+  let controls : Array[ControlEvent] = []
+  let mut replaced = false
+  let mut i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    let dt = if c.tick >= safe_tick { c.tick - safe_tick } else { safe_tick - c.tick }
+    if !replaced && c.controller == cc_sustain && dt <= tolerance_ticks {
+      controls.push(ControlEvent::{
+        id: c.id, tick: safe_tick, controller: cc_sustain, value: safe_val,
+        channel: c.channel, track: c.track, region_id: c.region_id,
+      })
+      replaced = true
+    } else {
+      controls.push(c)
+    }
+    i += 1
+  }
+  if replaced {
+    return rebuild_project(
+      proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+      clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+      proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+    )
+  }
+  add_control_event(proj, safe_tick, cc_sustain, safe_val, track)
+}
+
+pub fn delete_control_by_id(proj : Project, control_id : Int) -> Project {
+  let controls : Array[ControlEvent] = []
+  let mut i = 0
+  while i < proj.controls.length() {
+    if proj.controls[i].id != control_id {
+      controls.push(proj.controls[i])
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), controls, proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+// --- Track operations ---
+
+pub fn add_track(
+  proj : Project,
+  name : String,
+  channel : Int,
+  program : Int,
+  default_hand : Option[Hand],
+) -> Project {
+  let tracks = clone_tracks(proj.tracks)
+  let tid = proj.next_track_id
+  tracks.push(default_track(tid, name, channel, program, default_hand))
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), tracks, clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, tid + 1,
+  )
+}
+
+pub fn remove_track(proj : Project, track_id : Int) -> Project {
+  if proj.tracks.length() <= 1 { return clone_project(proj) }
+  let tracks : Array[Track] = []
+  let mut i = 0
+  while i < proj.tracks.length() {
+    if proj.tracks[i].id != track_id { tracks.push(proj.tracks[i]) }
+    i += 1
+  }
+  let regions : Array[Region] = []
+  i = 0
+  while i < proj.regions.length() {
+    if proj.regions[i].track_id != track_id { regions.push(proj.regions[i]) }
+    i += 1
+  }
+  let notes : Array[Note] = []
+  i = 0
+  while i < proj.notes.length() {
+    if proj.notes[i].track != track_id { notes.push(proj.notes[i]) }
+    i += 1
+  }
+  let controls : Array[ControlEvent] = []
+  i = 0
+  while i < proj.controls.length() {
+    if proj.controls[i].track != track_id { controls.push(proj.controls[i]) }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), tracks, regions, notes, controls,
+    proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+fn map_track(proj : Project, track_id : Int, f : (Track) -> Track) -> Project {
+  let tracks : Array[Track] = []
+  let mut i = 0
+  while i < proj.tracks.length() {
+    let t = proj.tracks[i]
+    tracks.push(if t.id == track_id { f(t) } else { t })
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), tracks, clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn toggle_track_mute(proj : Project, track_id : Int) -> Project {
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: !t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+  })
+}
+
+pub fn toggle_track_solo(proj : Project, track_id : Int) -> Project {
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: !t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+  })
+}
+
+pub fn set_track_volume(proj : Project, track_id : Int, volume : Double) -> Project {
+  let v = clamp_f(volume, 0.0, 1.5)
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: v, bank: t.bank, program: t.program, default_hand: t.default_hand }
+  })
+}
+
+pub fn set_track_program(proj : Project, track_id : Int, bank : Int, program : Int) -> Project {
+  let b = clamp_int(bank, 0, 127)
+  let p = clamp_int(program, 0, 127)
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: b, program: p, default_hand: t.default_hand }
+  })
+}
+
+pub fn set_track_channel(proj : Project, track_id : Int, channel : Int) -> Project {
+  let ch = clamp_int(channel, 0, 15)
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: ch, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: t.default_hand }
+  })
+}
+
+pub fn set_track_hand(proj : Project, track_id : Int, hand : Option[Hand]) -> Project {
+  map_track(proj, track_id, fn(t) {
+    Track::{ id: t.id, name: t.name, color_idx: t.color_idx, channel: t.channel, muted: t.muted, solo: t.solo, volume: t.volume, bank: t.bank, program: t.program, default_hand: hand }
+  })
+}
+
+// --- Region operations (Move, Split, Join) ---
+
+pub fn move_region(proj : Project, region_id : Int, delta_ticks : Int) -> Project {
+  let mut actual_delta = delta_ticks
+  let mut i = 0
+  while i < proj.regions.length() {
+    if proj.regions[i].id == region_id {
+      if proj.regions[i].start_tick + actual_delta < 0 {
+        actual_delta = -proj.regions[i].start_tick
+      }
+      break
+    }
+    i += 1
+  }
+  let regions : Array[Region] = []
+  i = 0
+  while i < proj.regions.length() {
+    let r = proj.regions[i]
+    if r.id == region_id {
+      regions.push(Region::{ id: r.id, track_id: r.track_id, name: r.name, start_tick: r.start_tick + actual_delta, duration_ticks: r.duration_ticks })
+    } else {
+      regions.push(r)
+    }
+    i += 1
+  }
+  let notes : Array[Note] = []
+  i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if n.region_id == region_id {
+      let st = if n.start_tick + actual_delta < 0 { 0 } else { n.start_tick + actual_delta }
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: st, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  let controls : Array[ControlEvent] = []
+  i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    if c.region_id == region_id {
+      let st = if c.tick + actual_delta < 0 { 0 } else { c.tick + actual_delta }
+      controls.push(ControlEvent::{
+        id: c.id, tick: st, controller: c.controller, value: c.value,
+        channel: c.channel, track: c.track, region_id: c.region_id,
+      })
+    } else {
+      controls.push(c)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), regions, notes, controls,
+    proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn split_region(proj : Project, region_id : Int, split_tick : Int) -> Project {
+  let mut found = -1
+  let mut i = 0
+  while i < proj.regions.length() {
+    if proj.regions[i].id == region_id { found = i; break }
+    i += 1
+  }
+  if found < 0 { return clone_project(proj) }
+  let r = proj.regions[found]
+  let end_t = r.start_tick + r.duration_ticks
+  if split_tick <= r.start_tick + 60 || split_tick >= end_t - 60 {
+    return clone_project(proj)
+  }
+  let new_rid = proj.next_region_id
+  let regions : Array[Region] = []
+  i = 0
+  while i < proj.regions.length() {
+    if i == found {
+      regions.push(Region::{ id: r.id, track_id: r.track_id, name: r.name, start_tick: r.start_tick, duration_ticks: split_tick - r.start_tick })
+      regions.push(Region::{ id: new_rid, track_id: r.track_id, name: "\{r.name} B", start_tick: split_tick, duration_ticks: end_t - split_tick })
+    } else {
+      regions.push(proj.regions[i])
+    }
+    i += 1
+  }
+  let notes : Array[Note] = []
+  i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if n.region_id == region_id && n.start_tick >= split_tick {
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: new_rid,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  let controls : Array[ControlEvent] = []
+  i = 0
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    if c.region_id == region_id && c.tick >= split_tick {
+      controls.push(ControlEvent::{
+        id: c.id, tick: c.tick, controller: c.controller, value: c.value,
+        channel: c.channel, track: c.track, region_id: new_rid,
+      })
+    } else {
+      controls.push(c)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), regions, notes, controls,
+    proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, new_rid + 1, proj.next_track_id,
+  )
+}
+
+pub fn join_regions(proj : Project, region_a : Int, region_b : Int) -> Project {
+  if region_a == region_b { return clone_project(proj) }
+  let mut ra : Option[Region] = None
+  let mut rb : Option[Region] = None
+  let mut i = 0
+  while i < proj.regions.length() {
+    let r = proj.regions[i]
+    if r.id == region_a { ra = Some(r) }
+    if r.id == region_b { rb = Some(r) }
+    i += 1
+  }
+  match (ra, rb) {
+    (Some(a), Some(b)) => {
+      if a.track_id != b.track_id { return clone_project(proj) }
+      let st = if a.start_tick < b.start_tick { a.start_tick } else { b.start_tick }
+      let ea = a.start_tick + a.duration_ticks
+      let eb = b.start_tick + b.duration_ticks
+      let en = if ea > eb { ea } else { eb }
+      let regions : Array[Region] = []
+      i = 0
+      while i < proj.regions.length() {
+        let r = proj.regions[i]
+        if r.id == a.id {
+          regions.push(Region::{ id: a.id, track_id: a.track_id, name: a.name, start_tick: st, duration_ticks: en - st })
+        } else if r.id != b.id {
+          regions.push(r)
+        }
+        i += 1
+      }
+      let notes : Array[Note] = []
+      i = 0
+      while i < proj.notes.length() {
+        let n = proj.notes[i]
+        if n.region_id == b.id {
+          notes.push(Note::{
+            id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+            velocity: n.velocity, channel: n.channel, track: n.track, region_id: a.id,
+            hand: n.hand, voice: n.voice,
+          })
+        } else {
+          notes.push(n)
+        }
+        i += 1
+      }
+      let controls : Array[ControlEvent] = []
+      i = 0
+      while i < proj.controls.length() {
+        let c = proj.controls[i]
+        if c.region_id == b.id {
+          controls.push(ControlEvent::{
+            id: c.id, tick: c.tick, controller: c.controller, value: c.value,
+            channel: c.channel, track: c.track, region_id: a.id,
+          })
+        } else {
+          controls.push(c)
+        }
+        i += 1
+      }
+      rebuild_project(
+        proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), regions, notes, controls,
+        proj.visual, proj.split_pitch,
+        proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+      )
+    }
+    _ => clone_project(proj)
+  }
+}
+
+// --- Tempo Map & VisualConfig operations ---
+
+pub fn set_project_bpm(proj : Project, bpm : Double) -> Project {
+  upsert_tempo_point(proj, 0, bpm)
+}
+
+pub fn upsert_tempo_point(proj : Project, tick : Int, bpm : Double) -> Project {
+  let tempos = clone_tempos(proj.tempos)
+  tempos.push(TempoPoint::{ tick: if tick < 0 { 0 } else { tick }, bpm: clamp_f(bpm, 20.0, 300.0) })
+  rebuild_project(
+    proj, tempos, clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn remove_tempo_point(proj : Project, tick : Int) -> Project {
+  if tick <= 0 { return clone_project(proj) }
+  let tempos : Array[TempoPoint] = []
+  let mut i = 0
+  while i < proj.tempos.length() {
+    if proj.tempos[i].tick != tick { tempos.push(proj.tempos[i]) }
+    i += 1
+  }
+  rebuild_project(
+    proj, tempos, clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn set_project_visual(proj : Project, visual : VisualConfig) -> Project {
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), visual, visual.hand_split_key,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn set_project_split(proj : Project, split_pitch : Int) -> Project {
+  let sp = clamp_int(split_pitch, 36, 84)
+  let v = proj.visual
+  let next_vis = VisualConfig::{
+    aspect: v.aspect, resolution: v.resolution, theme: v.theme, color_mode: v.color_mode,
+    fps: v.fps, look_ahead_secs: v.look_ahead_secs, glow: v.glow, particles: v.particles,
+    bloom: v.bloom, show_sustain_wash: v.show_sustain_wash, hand_split_key: sp,
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    clone_notes(proj.notes), clone_controls(proj.controls), next_vis, sp,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
 }

@@ -1,0 +1,571 @@
+// Pure-Pion zero-dependency JSON serialization for `.mujica` projects and StudioSettings.
+// Preserves full multi-track arrangement, regions, tempo curves, CC64 controls,
+// per-note hand/voice annotations, and VisualConfig across sessions and platforms.
+
+pub struct StudioSettings {
+  pub theme_idx : Int
+  pub aspect_idx : Int
+  pub color_mode_idx : Int
+  pub bloom_pct : Double
+  pub glow_pct : Double
+  pub particles_pct : Double
+  pub look_ahead_secs : Double
+  pub master_volume : Double
+  pub key_octave : Int
+  pub inspector_open : Bool
+  pub library_open : Bool
+}
+
+pub fn default_studio_settings() -> StudioSettings {
+  StudioSettings::{
+    theme_idx: 0,
+    aspect_idx: 0,
+    color_mode_idx: 0,
+    bloom_pct: 85.0,
+    glow_pct: 100.0,
+    particles_pct: 100.0,
+    look_ahead_secs: 3.0,
+    master_volume: 0.85,
+    key_octave: 4,
+    inspector_open: true,
+    library_open: false,
+  }
+}
+
+fn json_escape(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_char('"')
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s[i]
+    if c == 34 { // '"'
+      sb.write_string("\\\"")
+    } else if c == 92 { // '\'
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c >= 32 && c < 127 {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_char(' ')
+    }
+    i += 1
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+fn hand_to_code(h : Option[Hand]) -> Int {
+  match h {
+    Some(Hand::Left) => 1
+    Some(Hand::Right) => 2
+    None => 0
+  }
+}
+
+fn hand_from_code(c : Int) -> Option[Hand] {
+  match c {
+    1 => Some(Hand::Left)
+    2 => Some(Hand::Right)
+    _ => None
+  }
+}
+
+fn fmt_f2(v : Double) -> String {
+  let scaled = (v * 100.0).round().to_int()
+  let neg = scaled < 0
+  let abs_v = if neg { -scaled } else { scaled }
+  let whole = abs_v / 100
+  let frac = abs_v % 100
+  let frac_s = if frac < 10 { "0\{frac}" } else { "\{frac}" }
+  if neg { "-\{whole}.\{frac_s}" } else { "\{whole}.\{frac_s}" }
+}
+
+pub fn encode_settings_json(s : StudioSettings) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{")
+  sb.write_string("\"theme\":\{s.theme_idx},")
+  sb.write_string("\"aspect\":\{s.aspect_idx},")
+  sb.write_string("\"color_mode\":\{s.color_mode_idx},")
+  sb.write_string("\"bloom\":\{fmt_f2(s.bloom_pct)},")
+  sb.write_string("\"glow\":\{fmt_f2(s.glow_pct)},")
+  sb.write_string("\"particles\":\{fmt_f2(s.particles_pct)},")
+  sb.write_string("\"look_ahead\":\{fmt_f2(s.look_ahead_secs)},")
+  sb.write_string("\"volume\":\{fmt_f2(s.master_volume)},")
+  sb.write_string("\"octave\":\{s.key_octave},")
+  sb.write_string("\"inspector\":\{if s.inspector_open { 1 } else { 0 }},")
+  sb.write_string("\"library\":\{if s.library_open { 1 } else { 0 }}")
+  sb.write_string("}")
+  sb.to_string()
+}
+
+/// Encode a complete Project into compact `.mujica` JSON text.
+pub fn encode_project_json(proj : Project) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"version\":2,")
+  sb.write_string("\"title\":\{json_escape(proj.title)},")
+  sb.write_string("\"composer\":\{json_escape(proj.composer)},")
+  sb.write_string("\"ppq\":\{proj.ppq},")
+  sb.write_string("\"bpm\":\{fmt_f2(proj.bpm)},")
+  sb.write_string("\"ts_num\":\{proj.time_sig_num},")
+  sb.write_string("\"ts_den\":\{proj.time_sig_den},")
+  sb.write_string("\"split\":\{proj.split_pitch},")
+  // VisualConfig
+  let v = proj.visual
+  sb.write_string("\"visual\":[")
+  sb.write_string("\{aspect_index(v.aspect)},")
+  sb.write_string("\{resolution_index(v.resolution)},")
+  sb.write_string("\{theme_index(v.theme)},")
+  sb.write_string("\{color_mode_index(v.color_mode)},")
+  sb.write_string("\{v.fps},")
+  sb.write_string("\{fmt_f2(v.look_ahead_secs)},")
+  sb.write_string("\{fmt_f2(v.glow)},")
+  sb.write_string("\{fmt_f2(v.particles)},")
+  sb.write_string("\{fmt_f2(v.bloom)},")
+  sb.write_string("\{if v.show_sustain_wash { 1 } else { 0 }},")
+  sb.write_string("\{v.hand_split_key}],")
+  // Tempos: [[tick, bpm], ...]
+  sb.write_string("\"tempos\":[")
+  let mut i = 0
+  while i < proj.tempos.length() {
+    if i > 0 { sb.write_char(',') }
+    let tp = proj.tempos[i]
+    sb.write_string("[\{tp.tick},\{fmt_f2(tp.bpm)}]")
+    i += 1
+  }
+  sb.write_string("],")
+  // Tracks: [[id, name, color, ch, muted, solo, vol, bank, prog, hand], ...]
+  sb.write_string("\"tracks\":[")
+  i = 0
+  while i < proj.tracks.length() {
+    if i > 0 { sb.write_char(',') }
+    let tr = proj.tracks[i]
+    sb.write_string("[\{tr.id},\{json_escape(tr.name)},\{tr.color_idx},\{tr.channel},\{if tr.muted { 1 } else { 0 }},\{if tr.solo { 1 } else { 0 }},\{fmt_f2(tr.volume)},\{tr.bank},\{tr.program},\{hand_to_code(tr.default_hand)}]")
+    i += 1
+  }
+  sb.write_string("],")
+  // Regions: [[id, track_id, name, start, dur], ...]
+  sb.write_string("\"regions\":[")
+  i = 0
+  while i < proj.regions.length() {
+    if i > 0 { sb.write_char(',') }
+    let r = proj.regions[i]
+    sb.write_string("[\{r.id},\{r.track_id},\{json_escape(r.name)},\{r.start_tick},\{r.duration_ticks}]")
+    i += 1
+  }
+  sb.write_string("],")
+  // Notes: [[id, pitch, start, dur, vel, ch, track, reg, hand, voice], ...]
+  sb.write_string("\"notes\":[")
+  i = 0
+  while i < proj.notes.length() {
+    if i > 0 { sb.write_char(',') }
+    let n = proj.notes[i]
+    sb.write_string("[\{n.id},\{n.pitch},\{n.start_tick},\{n.duration_ticks},\{n.velocity},\{n.channel},\{n.track},\{n.region_id},\{hand_to_code(n.hand)},\{n.voice}]")
+    i += 1
+  }
+  sb.write_string("],")
+  // Controls: [[id, tick, cc, val, ch, track, reg], ...]
+  sb.write_string("\"controls\":[")
+  i = 0
+  while i < proj.controls.length() {
+    if i > 0 { sb.write_char(',') }
+    let c = proj.controls[i]
+    sb.write_string("[\{c.id},\{c.tick},\{c.controller},\{c.value},\{c.channel},\{c.track},\{c.region_id}]")
+    i += 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+// --- Minimal deterministic recursive-descent JSON reader for settings & .mujica projects ---
+
+struct JReader {
+  src : String
+  mut pos : Int
+}
+
+fn JReader::skip_ws(self : JReader) -> Unit {
+  let n = self.src.length()
+  while self.pos < n {
+    let c = self.src[self.pos]
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      self.pos += 1
+    } else {
+      break
+    }
+  }
+}
+
+fn JReader::peek(self : JReader) -> Int {
+  self.skip_ws()
+  if self.pos < self.src.length() { self.src[self.pos] } else { -1 }
+}
+
+fn JReader::expect_char(self : JReader, ch : Int) -> Bool {
+  self.skip_ws()
+  if self.pos < self.src.length() && self.src[self.pos] == ch {
+    self.pos += 1
+    true
+  } else {
+    false
+  }
+}
+
+fn JReader::read_string(self : JReader) -> Option[String] {
+  if !self.expect_char(34) { return None }
+  let sb = StringBuilder::new()
+  let n = self.src.length()
+  while self.pos < n {
+    let c = self.src[self.pos]
+    self.pos += 1
+    if c == 34 {
+      return Some(sb.to_string())
+    }
+    if c == 92 && self.pos < n {
+      let esc = self.src[self.pos]
+      self.pos += 1
+      if esc == 110 { sb.write_char('\n') }
+      else if esc == 114 { sb.write_char('\r') }
+      else if esc == 116 { sb.write_char('\t') }
+      else { sb.write_byte(esc.to_byte()) }
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  None
+}
+
+fn JReader::read_number(self : JReader) -> Option[Double] {
+  self.skip_ws()
+  let n = self.src.length()
+  if self.pos >= n { return None }
+  let mut neg = false
+  if self.src[self.pos] == 45 {
+    neg = true
+    self.pos += 1
+  }
+  let mut whole = 0.0
+  let mut has_digit = false
+  while self.pos < n {
+    let c = self.src[self.pos]
+    if c >= 48 && c <= 57 {
+      whole = whole * 10.0 + (c - 48).to_double()
+      has_digit = true
+      self.pos += 1
+    } else {
+      break
+    }
+  }
+  let mut frac = 0.0
+  let mut scale = 0.1
+  if self.pos < n && self.src[self.pos] == 46 {
+    self.pos += 1
+    while self.pos < n {
+      let c = self.src[self.pos]
+      if c >= 48 && c <= 57 {
+        frac = frac + (c - 48).to_double() * scale
+        scale = scale * 0.1
+        has_digit = true
+        self.pos += 1
+      } else {
+        break
+      }
+    }
+  }
+  if !has_digit { return None }
+  let num = whole + frac
+  Some(if neg { -num } else { num })
+}
+
+fn JReader::read_int(self : JReader) -> Option[Int] {
+  match self.read_number() {
+    Some(v) => Some(v.round().to_int())
+    None => None
+  }
+}
+
+fn JReader::skip_value(self : JReader) -> Unit {
+  let c = self.peek()
+  if c == 34 {
+    let _ = self.read_string()
+  } else if c == 91 { // '['
+    let _ = self.expect_char(91)
+    while self.peek() != 93 && self.peek() != -1 {
+      self.skip_value()
+      let _ = self.expect_char(44)
+    }
+    let _ = self.expect_char(93)
+  } else if c == 123 { // '{'
+    let _ = self.expect_char(123)
+    while self.peek() != 125 && self.peek() != -1 {
+      let _ = self.read_string()
+      let _ = self.expect_char(58)
+      self.skip_value()
+      let _ = self.expect_char(44)
+    }
+    let _ = self.expect_char(125)
+  } else {
+    let n = self.src.length()
+    while self.pos < n {
+      let ch = self.src[self.pos]
+      if ch == 44 || ch == 93 || ch == 125 || ch == 32 || ch == 10 || ch == 13 || ch == 9 {
+        break
+      }
+      self.pos += 1
+    }
+  }
+}
+
+pub fn decode_settings_json(raw : String) -> Option[StudioSettings] {
+  let r = JReader::{ src: raw, pos: 0 }
+  if !r.expect_char(123) { return None }
+  let mut theme = 0
+  let mut aspect = 0
+  let mut color_mode = 0
+  let mut bloom = 85.0
+  let mut glow = 100.0
+  let mut particles = 100.0
+  let mut look_ahead = 3.0
+  let mut volume = 0.85
+  let mut octave = 4
+  let mut inspector = true
+  let mut library = false
+  while r.peek() != 125 && r.peek() != -1 {
+    let key = match r.read_string() { Some(k) => k; None => return None }
+    if !r.expect_char(58) { return None }
+    if key == "theme" { theme = clamp_int(r.read_int().unwrap_or(0), 0, 3) }
+    else if key == "aspect" { aspect = clamp_int(r.read_int().unwrap_or(0), 0, 1) }
+    else if key == "color_mode" { color_mode = clamp_int(r.read_int().unwrap_or(0), 0, 2) }
+    else if key == "bloom" { bloom = clamp_f(r.read_number().unwrap_or(85.0), 0.0, 150.0) }
+    else if key == "glow" { glow = clamp_f(r.read_number().unwrap_or(100.0), 0.0, 200.0) }
+    else if key == "particles" { particles = clamp_f(r.read_number().unwrap_or(100.0), 0.0, 200.0) }
+    else if key == "look_ahead" { look_ahead = clamp_f(r.read_number().unwrap_or(3.0), 1.0, 6.0) }
+    else if key == "volume" { volume = clamp_f(r.read_number().unwrap_or(0.85), 0.0, 1.5) }
+    else if key == "octave" { octave = clamp_int(r.read_int().unwrap_or(4), 1, 7) }
+    else if key == "inspector" { inspector = r.read_int().unwrap_or(1) != 0 }
+    else if key == "library" { library = r.read_int().unwrap_or(0) != 0 }
+    else { r.skip_value() }
+    let _ = r.expect_char(44)
+  }
+  Some(StudioSettings::{
+    theme_idx: theme,
+    aspect_idx: aspect,
+    color_mode_idx: color_mode,
+    bloom_pct: bloom,
+    glow_pct: glow,
+    particles_pct: particles,
+    look_ahead_secs: look_ahead,
+    master_volume: volume,
+    key_octave: octave,
+    inspector_open: inspector,
+    library_open: library,
+  })
+}
+
+pub fn decode_project_json(raw : String) -> Option[Project] {
+  let r = JReader::{ src: raw, pos: 0 }
+  if !r.expect_char(123) { return None }
+  let mut title = "Untitled"
+  let mut composer = "Mujica Studio"
+  let mut ppq = 480
+  let mut bpm = 120.0
+  let mut ts_num = 4
+  let mut ts_den = 4
+  let mut split = 60
+  let mut visual = default_visual_config()
+  let tempos : Array[TempoPoint] = []
+  let tracks : Array[Track] = []
+  let regions : Array[Region] = []
+  let notes : Array[Note] = []
+  let controls : Array[ControlEvent] = []
+  let mut max_nid = 0
+  let mut max_cid = 0
+  let mut max_rid = 0
+  let mut max_tid = -1
+
+  while r.peek() != 125 && r.peek() != -1 {
+    let key = match r.read_string() { Some(k) => k; None => return None }
+    if !r.expect_char(58) { return None }
+    if key == "title" { title = r.read_string().unwrap_or(title) }
+    else if key == "composer" { composer = r.read_string().unwrap_or(composer) }
+    else if key == "ppq" { ppq = clamp_int(r.read_int().unwrap_or(480), 24, 9600) }
+    else if key == "bpm" { bpm = clamp_f(r.read_number().unwrap_or(120.0), 20.0, 300.0) }
+    else if key == "ts_num" { ts_num = clamp_int(r.read_int().unwrap_or(4), 1, 16) }
+    else if key == "ts_den" { ts_den = clamp_int(r.read_int().unwrap_or(4), 1, 16) }
+    else if key == "split" { split = clamp_int(r.read_int().unwrap_or(60), 36, 84) }
+    else if key == "visual" && r.expect_char(91) {
+      let a = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+      let res = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+      let th = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+      let cm = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+      let fps = clamp_int(r.read_int().unwrap_or(60), 24, 120); let _ = r.expect_char(44)
+      let la = clamp_f(r.read_number().unwrap_or(3.0), 1.0, 6.0); let _ = r.expect_char(44)
+      let gl = clamp_f(r.read_number().unwrap_or(1.0), 0.0, 2.0); let _ = r.expect_char(44)
+      let pt = clamp_f(r.read_number().unwrap_or(1.0), 0.0, 2.0); let _ = r.expect_char(44)
+      let bl = clamp_f(r.read_number().unwrap_or(0.85), 0.0, 1.5); let _ = r.expect_char(44)
+      let sw = r.read_int().unwrap_or(1) != 0; let _ = r.expect_char(44)
+      let sk = clamp_int(r.read_int().unwrap_or(60), 36, 84)
+      let _ = r.expect_char(93)
+      visual = VisualConfig::{
+        aspect: aspect_from_index(a),
+        resolution: resolution_from_index(res),
+        theme: theme_from_index(th),
+        color_mode: color_mode_from_index(cm),
+        fps: fps,
+        look_ahead_secs: la,
+        glow: gl,
+        particles: pt,
+        bloom: bl,
+        show_sustain_wash: sw,
+        hand_split_key: sk,
+      }
+    } else if key == "tempos" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let t = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let b = clamp_f(r.read_number().unwrap_or(120.0), 20.0, 300.0)
+        let _ = r.expect_char(93)
+        tempos.push(TempoPoint::{ tick: if t < 0 { 0 } else { t }, bpm: b })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else if key == "tracks" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let id = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let name = r.read_string().unwrap_or("Track"); let _ = r.expect_char(44)
+        let col = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let ch = clamp_int(r.read_int().unwrap_or(0), 0, 15); let _ = r.expect_char(44)
+        let m = r.read_int().unwrap_or(0) != 0; let _ = r.expect_char(44)
+        let s = r.read_int().unwrap_or(0) != 0; let _ = r.expect_char(44)
+        let vol = clamp_f(r.read_number().unwrap_or(1.0), 0.0, 1.5); let _ = r.expect_char(44)
+        let bank = clamp_int(r.read_int().unwrap_or(0), 0, 127); let _ = r.expect_char(44)
+        let prog = clamp_int(r.read_int().unwrap_or(0), 0, 127); let _ = r.expect_char(44)
+        let h = hand_from_code(r.read_int().unwrap_or(0))
+        let _ = r.expect_char(93)
+        if id > max_tid { max_tid = id }
+        tracks.push(Track::{
+          id: id,
+          name: name,
+          color_idx: col,
+          channel: ch,
+          muted: m,
+          solo: s,
+          volume: vol,
+          bank: bank,
+          program: prog,
+          default_hand: h,
+        })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else if key == "regions" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let id = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+        let tid = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let name = r.read_string().unwrap_or("Region"); let _ = r.expect_char(44)
+        let st = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let dur = r.read_int().unwrap_or(ppq * 4)
+        let _ = r.expect_char(93)
+        if id > max_rid { max_rid = id }
+        regions.push(Region::{
+          id: id,
+          track_id: tid,
+          name: name,
+          start_tick: if st < 0 { 0 } else { st },
+          duration_ticks: if dur < 1 { 1 } else { dur },
+        })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else if key == "notes" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let id = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+        let p = clamp_int(r.read_int().unwrap_or(60), 0, 127); let _ = r.expect_char(44)
+        let st = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let dur = r.read_int().unwrap_or(240); let _ = r.expect_char(44)
+        let vel = clamp_int(r.read_int().unwrap_or(96), 1, 127); let _ = r.expect_char(44)
+        let ch = clamp_int(r.read_int().unwrap_or(0), 0, 15); let _ = r.expect_char(44)
+        let tr = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let reg = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+        let h = hand_from_code(r.read_int().unwrap_or(0)); let _ = r.expect_char(44)
+        let vo = clamp_int(r.read_int().unwrap_or(0), 0, 4)
+        let _ = r.expect_char(93)
+        if id > max_nid { max_nid = id }
+        notes.push(Note::{
+          id: id,
+          pitch: p,
+          start_tick: if st < 0 { 0 } else { st },
+          duration_ticks: if dur < 1 { 1 } else { dur },
+          velocity: vel,
+          channel: ch,
+          track: tr,
+          region_id: reg,
+          hand: h,
+          voice: vo,
+        })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else if key == "controls" && r.expect_char(91) {
+      while r.peek() == 91 {
+        let _ = r.expect_char(91)
+        let id = r.read_int().unwrap_or(1); let _ = r.expect_char(44)
+        let tick = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let cc = clamp_int(r.read_int().unwrap_or(64), 0, 127); let _ = r.expect_char(44)
+        let cc_val = clamp_int(r.read_int().unwrap_or(0), 0, 127); let _ = r.expect_char(44)
+        let ch = clamp_int(r.read_int().unwrap_or(0), 0, 15); let _ = r.expect_char(44)
+        let tr = r.read_int().unwrap_or(0); let _ = r.expect_char(44)
+        let reg = r.read_int().unwrap_or(1)
+        let _ = r.expect_char(93)
+        if id > max_cid { max_cid = id }
+        controls.push(ControlEvent::{
+          id: id,
+          tick: if tick < 0 { 0 } else { tick },
+          controller: cc,
+          value: cc_val,
+          channel: ch,
+          track: tr,
+          region_id: reg,
+        })
+        let _ = r.expect_char(44)
+      }
+      let _ = r.expect_char(93)
+    } else {
+      r.skip_value()
+    }
+    let _ = r.expect_char(44)
+  }
+
+  let norm_tempos = normalize_tempos(tempos, bpm)
+  if tracks.length() == 0 {
+    tracks.push(default_track(0, "Piano", 0, 0, None))
+    max_tid = 0
+  }
+  Some(Project::{
+    title: title,
+    composer: composer,
+    ppq: ppq,
+    bpm: norm_tempos[0].bpm,
+    tempos: norm_tempos,
+    time_sig_num: ts_num,
+    time_sig_den: ts_den,
+    split_pitch: split,
+    visual: visual,
+    tracks: tracks,
+    regions: regions,
+    notes: notes,
+    controls: controls,
+    next_note_id: max_nid + 1,
+    next_control_id: max_cid + 1,
+    next_region_id: max_rid + 1,
+    next_track_id: max_tid + 1,
+  })
+}

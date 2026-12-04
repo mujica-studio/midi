@@ -1,5 +1,10 @@
-// Core music studio data model, concert stage color themes, and pure color/pitch utilities.
+// Core music studio data model, concert stage color themes, global tempo curves,
+// multi-track regions, hand/voice tagging, and pure color/pitch utilities.
 // Zero UI or OS dependencies — shared identically by Native (macOS/Windows/Linux) and WebGL2 (wasm32).
+
+pub let cc_bank_msb : Int = 0
+pub let cc_volume : Int = 7
+pub let cc_sustain : Int = 64
 
 pub enum StageTheme {
   Obsidian
@@ -10,7 +15,62 @@ pub enum StageTheme {
 
 pub enum StudioMode {
   Perform
+  Tracks
   Roll
+  Mixer
+  Events
+}
+
+pub enum AspectPreset {
+  Landscape16x9
+  Portrait9x16
+}
+
+pub enum VideoResolution {
+  Hd720
+  Fhd1080
+  Uhd4k
+}
+
+pub enum VisualColorMode {
+  ByHand
+  ByTrack
+  ByVelocity
+}
+
+pub enum Hand {
+  Left
+  Right
+}
+
+pub struct VisualConfig {
+  pub aspect : AspectPreset
+  pub resolution : VideoResolution
+  pub theme : StageTheme
+  pub color_mode : VisualColorMode
+  pub fps : Int
+  pub look_ahead_secs : Double
+  pub glow : Double
+  pub particles : Double
+  pub bloom : Double
+  pub show_sustain_wash : Bool
+  pub hand_split_key : Int
+}
+
+pub fn default_visual_config() -> VisualConfig {
+  VisualConfig::{
+    aspect: AspectPreset::Landscape16x9,
+    resolution: VideoResolution::Fhd1080,
+    theme: StageTheme::Obsidian,
+    color_mode: VisualColorMode::ByHand,
+    fps: 60,
+    look_ahead_secs: 3.0,
+    glow: 1.0,
+    particles: 1.0,
+    bloom: 0.85,
+    show_sustain_wash: true,
+    hand_split_key: 60,
+  }
 }
 
 pub struct ThemePalette {
@@ -37,6 +97,11 @@ pub struct ThemePalette {
   pub keybed_bg : Int64
 }
 
+pub struct TempoPoint {
+  pub tick : Int
+  pub bpm : Double
+}
+
 pub struct Note {
   pub id : Int
   pub pitch : Int
@@ -45,18 +110,50 @@ pub struct Note {
   pub velocity : Int
   pub channel : Int
   pub track : Int
+  pub region_id : Int
+  pub hand : Option[Hand]
+  pub voice : Int
+}
+
+pub struct ControlEvent {
+  pub id : Int
+  pub tick : Int
+  pub controller : Int
+  pub value : Int
+  pub channel : Int
+  pub track : Int
+  pub region_id : Int
+}
+
+pub struct Region {
+  pub id : Int
+  pub track_id : Int
+  pub name : String
+  pub start_tick : Int
+  pub duration_ticks : Int
 }
 
 pub struct Track {
   pub id : Int
   pub name : String
+  pub color_idx : Int
+  pub channel : Int
   pub muted : Bool
   pub solo : Bool
+  pub volume : Double
+  pub bank : Int
+  pub program : Int
+  pub default_hand : Option[Hand]
 }
 
-pub struct SustainEvent {
-  pub tick : Int
-  pub down : Bool
+pub struct LiveNote {
+  pub id : Int
+  pub pitch : Int
+  pub velocity : Int
+  pub start_secs : Double
+  pub released_secs : Double
+  pub is_right : Bool
+  pub track_color : Int
 }
 
 pub struct Project {
@@ -64,11 +161,40 @@ pub struct Project {
   pub composer : String
   pub ppq : Int
   pub bpm : Double
+  pub tempos : Array[TempoPoint]
+  pub time_sig_num : Int
+  pub time_sig_den : Int
   pub split_pitch : Int
+  pub visual : VisualConfig
   pub tracks : Array[Track]
+  pub regions : Array[Region]
   pub notes : Array[Note]
-  pub sustain : Array[SustainEvent]
+  pub controls : Array[ControlEvent]
   pub next_note_id : Int
+  pub next_control_id : Int
+  pub next_region_id : Int
+  pub next_track_id : Int
+}
+
+pub fn default_track(
+  id : Int,
+  name : String,
+  channel : Int,
+  program : Int,
+  default_hand : Option[Hand],
+) -> Track {
+  Track::{
+    id: id,
+    name: name,
+    color_idx: id % 8,
+    channel: clamp_int(channel, 0, 15),
+    muted: false,
+    solo: false,
+    volume: 1.0,
+    bank: 0,
+    program: clamp_int(program, 0, 127),
+    default_hand: default_hand,
+  }
 }
 
 pub fn clamp_int(v : Int, lo : Int, hi : Int) -> Int {
@@ -113,6 +239,76 @@ pub fn lerp_color(c0 : Int64, c1 : Int64, t : Double) -> Int64 {
   )
 }
 
+pub fn aspect_index(a : AspectPreset) -> Int {
+  match a {
+    AspectPreset::Landscape16x9 => 0
+    AspectPreset::Portrait9x16 => 1
+  }
+}
+
+pub fn aspect_from_index(i : Int) -> AspectPreset {
+  if i == 1 { AspectPreset::Portrait9x16 } else { AspectPreset::Landscape16x9 }
+}
+
+pub fn aspect_label(a : AspectPreset) -> String {
+  match a {
+    AspectPreset::Landscape16x9 => "16:9"
+    AspectPreset::Portrait9x16 => "9:16"
+  }
+}
+
+pub fn resolution_index(r : VideoResolution) -> Int {
+  match r {
+    VideoResolution::Hd720 => 0
+    VideoResolution::Fhd1080 => 1
+    VideoResolution::Uhd4k => 2
+  }
+}
+
+pub fn resolution_from_index(i : Int) -> VideoResolution {
+  match i {
+    0 => VideoResolution::Hd720
+    2 => VideoResolution::Uhd4k
+    _ => VideoResolution::Fhd1080
+  }
+}
+
+pub fn resolution_dimensions(r : VideoResolution, a : AspectPreset) -> (Int, Int) {
+  let (long_s, short_s) = match r {
+    VideoResolution::Hd720 => (1280, 720)
+    VideoResolution::Fhd1080 => (1920, 1080)
+    VideoResolution::Uhd4k => (3840, 2160)
+  }
+  match a {
+    AspectPreset::Landscape16x9 => (long_s, short_s)
+    AspectPreset::Portrait9x16 => (short_s, long_s)
+  }
+}
+
+pub fn color_mode_index(m : VisualColorMode) -> Int {
+  match m {
+    VisualColorMode::ByHand => 0
+    VisualColorMode::ByTrack => 1
+    VisualColorMode::ByVelocity => 2
+  }
+}
+
+pub fn color_mode_from_index(i : Int) -> VisualColorMode {
+  match i {
+    1 => VisualColorMode::ByTrack
+    2 => VisualColorMode::ByVelocity
+    _ => VisualColorMode::ByHand
+  }
+}
+
+pub fn color_mode_label(m : VisualColorMode) -> String {
+  match m {
+    VisualColorMode::ByHand => "Hand"
+    VisualColorMode::ByTrack => "Track"
+    VisualColorMode::ByVelocity => "Velocity"
+  }
+}
+
 pub fn theme_index(theme : StageTheme) -> Int {
   match theme {
     StageTheme::Obsidian => 0
@@ -131,6 +327,34 @@ pub fn theme_from_index(idx : Int) -> StageTheme {
   }
 }
 
+/// Track color palette (8 distinct musical track hues): returns (body, core, glow).
+pub fn track_color(idx : Int) -> (Int64, Int64, Int64) {
+  let k = ((idx % 8) + 8) % 8
+  match k {
+    0 => (0x35B8FFFFL, 0xD2F5FFFFL, 0x269BFF99L) // Sky Cyan
+    1 => (0x9F6BFFFFL, 0xEAD9FFFFL, 0x8A4FFF99L) // Royal Amethyst
+    2 => (0x2CE8B5FFL, 0xD8FFF3FFL, 0x24DBA899L) // Aurora Mint
+    3 => (0xF6B74BFFL, 0xFFF3D4FFL, 0xF0A03099L) // Champagne Gold
+    4 => (0xFF6B7AFFL, 0xFFE0E4FFL, 0xFF475899L) // Rose Coral
+    5 => (0x5CE1E6FFL, 0xE0FDFFFFL, 0x38C6D099L) // Electric Teal
+    6 => (0xFF9F43FFL, 0xFFEAD4FFL, 0xF57C1899L) // Warm Tangerine
+    _ => (0xA3E635FFL, 0xECFCCBFFL, 0x84CC1699L) // Lime Spark
+  }
+}
+
+/// Velocity heat map: cool twilight blue (pp) -> luminous cyan (mf) -> blazing gold (ff).
+pub fn velocity_color(velocity : Int) -> (Int64, Int64, Int64) {
+  let t = clamp_f(velocity.to_double() / 127.0, 0.0, 1.0)
+  let body = if t < 0.5 {
+    lerp_color(0x3B68D8FFL, 0x2AD8C8FFL, t * 2.0)
+  } else {
+    lerp_color(0x2AD8C8FFL, 0xFFB838FFL, (t - 0.5) * 2.0)
+  }
+  let core = lerp_color(body, 0xFFFFFFFFL, 0.65)
+  let glow = with_alpha(body, 0.62)
+  (body, core, glow)
+}
+
 pub fn theme_palette(theme : StageTheme) -> ThemePalette {
   match theme {
     StageTheme::Obsidian => ThemePalette::{
@@ -146,7 +370,7 @@ pub fn theme_palette(theme : StageTheme) -> ThemePalette {
       rh_body: 0x35B8FFFFL,
       rh_core: 0xD2F5FFFFL,
       rh_glow: 0x269BFF99L,
-      lh_body: 0x9F6BFFL * 0x100L + 0xFFL,
+      lh_body: 0x9F6BFFFFL,
       lh_core: 0xEAD9FFFFL,
       lh_glow: 0x8A4FFF99L,
       live_body: 0x2CE8B5FFL,
@@ -253,38 +477,183 @@ pub fn secs_to_ticks(secs : Double, ppq : Int, bpm : Double) -> Int {
   (beats * safe_ppq.to_double()).round().to_int()
 }
 
+/// Normalize a tempo map: sort by tick, keep last point on duplicate tick, ensure tick 0 exists.
+pub fn normalize_tempos(tempos : Array[TempoPoint], fallback_bpm : Double) -> Array[TempoPoint] {
+  let safe_fallback = clamp_f(fallback_bpm, 20.0, 300.0)
+  let raw : Array[TempoPoint] = []
+  let mut i = 0
+  while i < tempos.length() {
+    let tp = tempos[i]
+    raw.push(TempoPoint::{
+      tick: if tp.tick < 0 { 0 } else { tp.tick },
+      bpm: clamp_f(tp.bpm, 20.0, 300.0),
+    })
+    i += 1
+  }
+  // Stable insertion sort by tick
+  let mut k = 1
+  while k < raw.length() {
+    let cur = raw[k]
+    let mut j = k - 1
+    while j >= 0 && raw[j].tick > cur.tick {
+      raw[j + 1] = raw[j]
+      j -= 1
+    }
+    raw[j + 1] = cur
+    k += 1
+  }
+  // Deduplicate equal ticks (keep last)
+  let dedup : Array[TempoPoint] = []
+  i = 0
+  while i < raw.length() {
+    let tp = raw[i]
+    if dedup.length() > 0 && dedup[dedup.length() - 1].tick == tp.tick {
+      dedup[dedup.length() - 1] = tp
+    } else {
+      dedup.push(tp)
+    }
+    i += 1
+  }
+  if dedup.length() == 0 || dedup[0].tick > 0 {
+    let out : Array[TempoPoint] = [TempoPoint::{ tick: 0, bpm: safe_fallback }]
+    i = 0
+    while i < dedup.length() {
+      out.push(dedup[i])
+      i += 1
+    }
+    return out
+  }
+  dedup
+}
+
+/// Return active BPM at a given tick along the project's global Tempo Map.
+pub fn bpm_at_tick(proj : Project, tick : Int) -> Double {
+  if proj.tempos.length() == 0 {
+    return if proj.bpm < 20.0 { 120.0 } else { proj.bpm }
+  }
+  let mut cur = proj.tempos[0].bpm
+  let mut i = 1
+  while i < proj.tempos.length() {
+    if proj.tempos[i].tick <= tick {
+      cur = proj.tempos[i].bpm
+    } else {
+      break
+    }
+    i += 1
+  }
+  cur
+}
+
+/// Exact piecewise tick -> seconds conversion respecting the project's global Tempo Map.
+pub fn project_tick_to_secs(proj : Project, tick : Int) -> Double {
+  if tick <= 0 { return 0.0 }
+  let ppq = if proj.ppq <= 0 { 480 } else { proj.ppq }
+  if proj.tempos.length() <= 1 {
+    let bpm = if proj.tempos.length() == 1 { proj.tempos[0].bpm } else { proj.bpm }
+    return ticks_to_secs(tick, ppq, bpm)
+  }
+  let mut secs = 0.0
+  let mut prev_tick = 0
+  let mut cur_bpm = proj.tempos[0].bpm
+  let mut i = 1
+  while i < proj.tempos.length() {
+    let tp = proj.tempos[i]
+    if tp.tick >= tick {
+      break
+    }
+    secs += ticks_to_secs(tp.tick - prev_tick, ppq, cur_bpm)
+    prev_tick = tp.tick
+    cur_bpm = tp.bpm
+    i += 1
+  }
+  secs + ticks_to_secs(tick - prev_tick, ppq, cur_bpm)
+}
+
+/// Exact piecewise seconds -> tick conversion respecting the project's global Tempo Map.
+pub fn project_secs_to_tick(proj : Project, secs : Double) -> Int {
+  if secs <= 0.0 { return 0 }
+  let ppq = if proj.ppq <= 0 { 480 } else { proj.ppq }
+  if proj.tempos.length() <= 1 {
+    let bpm = if proj.tempos.length() == 1 { proj.tempos[0].bpm } else { proj.bpm }
+    return secs_to_ticks(secs, ppq, bpm)
+  }
+  let mut acc_secs = 0.0
+  let mut prev_tick = 0
+  let mut cur_bpm = proj.tempos[0].bpm
+  let mut i = 1
+  while i < proj.tempos.length() {
+    let tp = proj.tempos[i]
+    let seg_secs = ticks_to_secs(tp.tick - prev_tick, ppq, cur_bpm)
+    if acc_secs + seg_secs >= secs {
+      return prev_tick + secs_to_ticks(secs - acc_secs, ppq, cur_bpm)
+    }
+    acc_secs += seg_secs
+    prev_tick = tp.tick
+    cur_bpm = tp.bpm
+    i += 1
+  }
+  prev_tick + secs_to_ticks(secs - acc_secs, ppq, cur_bpm)
+}
+
 pub fn project_duration_ticks(proj : Project) -> Int {
   let mut max_end = proj.ppq * 4
-  let n = proj.notes.length()
   let mut i = 0
-  while i < n {
+  while i < proj.notes.length() {
     let note = proj.notes[i]
     let end = note.start_tick + note.duration_ticks
-    if end > max_end {
-      max_end = end
-    }
+    if end > max_end { max_end = end }
+    i += 1
+  }
+  i = 0
+  while i < proj.regions.length() {
+    let reg = proj.regions[i]
+    let end = reg.start_tick + reg.duration_ticks
+    if end > max_end { max_end = end }
     i += 1
   }
   max_end
 }
 
 pub fn project_duration_secs(proj : Project) -> Double {
-  ticks_to_secs(project_duration_ticks(proj), proj.ppq, proj.bpm)
+  project_tick_to_secs(proj, project_duration_ticks(proj))
 }
 
-/// Determine whether a note belongs to Right Hand (true) or Left Hand (false).
-/// Track 0 = Right Hand, Track 1 = Left Hand when multi-track, otherwise split by `split_pitch`.
-pub fn is_right_hand(proj : Project, note : Note) -> Bool {
-  if proj.tracks.length() >= 2 {
-    if note.track == 0 {
-      note.pitch >= proj.split_pitch - 7
-    } else if note.track == 1 {
-      false
-    } else {
-      note.pitch >= proj.split_pitch
+pub fn find_track(proj : Project, track_id : Int) -> Option[Track] {
+  let mut i = 0
+  while i < proj.tracks.length() {
+    if proj.tracks[i].id == track_id {
+      return Some(proj.tracks[i])
     }
-  } else {
-    note.pitch >= proj.split_pitch
+    i += 1
+  }
+  None
+}
+
+/// Resolve a note's effective Hand: explicit Note.hand -> Track.default_hand -> split_pitch fallback.
+pub fn note_hand(proj : Project, note : Note) -> Hand {
+  match note.hand {
+    Some(h) => h
+    None => match find_track(proj, note.track) {
+      Some(tr) => match tr.default_hand {
+        Some(th) => th
+        None => if note.pitch >= proj.split_pitch { Hand::Right } else { Hand::Left }
+      }
+      None => if note.pitch >= proj.split_pitch { Hand::Right } else { Hand::Left }
+    }
+  }
+}
+
+pub fn is_right_hand(proj : Project, note : Note) -> Bool {
+  match note_hand(proj, note) {
+    Hand::Right => true
+    Hand::Left => false
+  }
+}
+
+pub fn track_color_for_note(proj : Project, note : Note) -> Int {
+  match find_track(proj, note.track) {
+    Some(tr) => tr.color_idx
+    None => note.track
   }
 }
 
@@ -293,9 +662,7 @@ pub fn is_track_audible(proj : Project, track_id : Int) -> Bool {
   let n = proj.tracks.length()
   let mut i = 0
   while i < n {
-    if proj.tracks[i].solo {
-      any_solo = true
-    }
+    if proj.tracks[i].solo { any_solo = true }
     i += 1
   }
   i = 0
@@ -312,36 +679,38 @@ pub fn is_track_audible(proj : Project, track_id : Int) -> Bool {
   !any_solo
 }
 
+pub fn clone_tempos(tempos : Array[TempoPoint]) -> Array[TempoPoint] {
+  let out : Array[TempoPoint] = []
+  let mut i = 0
+  while i < tempos.length() { out.push(tempos[i]); i += 1 }
+  out
+}
+
 pub fn clone_notes(notes : Array[Note]) -> Array[Note] {
   let out : Array[Note] = []
-  let n = notes.length()
   let mut i = 0
-  while i < n {
-    out.push(notes[i])
-    i += 1
-  }
+  while i < notes.length() { out.push(notes[i]); i += 1 }
   out
 }
 
 pub fn clone_tracks(tracks : Array[Track]) -> Array[Track] {
   let out : Array[Track] = []
-  let n = tracks.length()
   let mut i = 0
-  while i < n {
-    out.push(tracks[i])
-    i += 1
-  }
+  while i < tracks.length() { out.push(tracks[i]); i += 1 }
   out
 }
 
-pub fn clone_sustain(events : Array[SustainEvent]) -> Array[SustainEvent] {
-  let out : Array[SustainEvent] = []
-  let n = events.length()
+pub fn clone_regions(regions : Array[Region]) -> Array[Region] {
+  let out : Array[Region] = []
   let mut i = 0
-  while i < n {
-    out.push(events[i])
-    i += 1
-  }
+  while i < regions.length() { out.push(regions[i]); i += 1 }
+  out
+}
+
+pub fn clone_controls(events : Array[ControlEvent]) -> Array[ControlEvent] {
+  let out : Array[ControlEvent] = []
+  let mut i = 0
+  while i < events.length() { out.push(events[i]); i += 1 }
   out
 }
 
@@ -351,11 +720,19 @@ pub fn clone_project(proj : Project) -> Project {
     composer: proj.composer,
     ppq: proj.ppq,
     bpm: proj.bpm,
+    tempos: clone_tempos(proj.tempos),
+    time_sig_num: proj.time_sig_num,
+    time_sig_den: proj.time_sig_den,
     split_pitch: proj.split_pitch,
+    visual: proj.visual,
     tracks: clone_tracks(proj.tracks),
+    regions: clone_regions(proj.regions),
     notes: clone_notes(proj.notes),
-    sustain: clone_sustain(proj.sustain),
+    controls: clone_controls(proj.controls),
     next_note_id: proj.next_note_id,
+    next_control_id: proj.next_control_id,
+    next_region_id: proj.next_region_id,
+    next_track_id: proj.next_track_id,
   }
 }
 
@@ -368,4 +745,15 @@ pub fn format_timecode(secs : Double) -> String {
   let rem_secs = total_secs % 60
   let sec_str = if rem_secs < 10 { "0\{rem_secs}" } else { "\{rem_secs}" }
   "\{mins}:\{sec_str}.\{tenths}"
+}
+
+pub fn format_bar_beat(proj : Project, tick : Int) -> String {
+  let safe_ppq = if proj.ppq <= 0 { 480 } else { proj.ppq }
+  let beats_per_bar = if proj.time_sig_num <= 0 { 4 } else { proj.time_sig_num }
+  let t = if tick < 0 { 0 } else { tick }
+  let total_beats = t / safe_ppq
+  let bar = total_beats / beats_per_bar + 1
+  let beat = total_beats % beats_per_bar + 1
+  let sub = ((t % safe_ppq) * 4) / safe_ppq + 1
+  "\{bar}.\{beat}.\{sub}"
 }

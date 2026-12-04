@@ -1,5 +1,7 @@
 // Pure-Pion Standard MIDI File (SMF Type 0 & Type 1) binary encoder and decoder.
-// Supports VLQ, running status, Note On/Off, Sustain Pedal CC64, and Set Tempo meta events.
+// Supports VLQ, running status, Note On/Off, first-class CC 64 Sustain (0..127),
+// GM Bank Select + Program Change + Channel Volume, Track Names, Time Signatures,
+// and full multi-point Global Tempo Maps (FF 51 03).
 
 pub struct MidiEventRaw {
   pub tick : Int
@@ -62,7 +64,6 @@ fn read_vlq(data : Array[Int], pos : Int, end : Int) -> (Int, Int) {
 }
 
 fn sort_raw_events(events : Array[MidiEventRaw]) -> Unit {
-  // Insertion sort (deterministic, stable, fast for MIDI tracks)
   let n = events.length()
   let mut i = 1
   while i < n {
@@ -74,6 +75,49 @@ fn sort_raw_events(events : Array[MidiEventRaw]) -> Unit {
     }
     events[j + 1] = cur
     i += 1
+  }
+}
+
+fn encode_meta_text(meta_type : Int, text : String) -> Array[Int] {
+  let bytes : Array[Int] = [0xFF, meta_type & 0xFF]
+  let raw : Array[Int] = []
+  let mut i = 0
+  while i < text.length() {
+    let c = text[i]
+    if c >= 32 && c < 127 {
+      raw.push(c)
+    }
+    i += 1
+  }
+  push_vlq(bytes, raw.length())
+  i = 0
+  while i < raw.length() {
+    bytes.push(raw[i])
+    i += 1
+  }
+  bytes
+}
+
+fn decode_ascii_slice(data : Array[Int], start : Int, len : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < len && start + i < data.length() {
+    let b = data[start + i] & 0xFF
+    if b >= 32 && b < 127 {
+      sb.write_byte(b.to_byte())
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn den_to_power_of_two(den : Int) -> Int {
+  match den {
+    1 => 0
+    2 => 1
+    8 => 3
+    16 => 4
+    _ => 2
   }
 }
 
@@ -95,7 +139,6 @@ fn encode_track_chunk(events : Array[MidiEventRaw]) -> Array[Int] {
     }
     i += 1
   }
-  // End of Track meta event
   push_vlq(body, 0)
   body.push(0xFF)
   body.push(0x2F)
@@ -112,63 +155,97 @@ fn encode_track_chunk(events : Array[MidiEventRaw]) -> Array[Int] {
 }
 
 /// Encode a Project into Standard MIDI File (SMF Type 1) raw byte values (0..255).
+/// Preserves global Tempo Map, Time Signature, track names, GM bank/program/volume,
+/// first-class CC 64 sustain values, and multi-track notes.
 pub fn encode_smf(proj : Project) -> Array[Int] {
   let num_tracks = if proj.tracks.length() > 0 { proj.tracks.length() } else { 1 }
   let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
   let out : Array[Int] = [
-    0x4D, 0x54, 0x68, 0x64, // "MThd"
-    0x00, 0x00, 0x00, 0x06, // header len = 6
+    0x4D, 0x54, 0x68, 0x64,
+    0x00, 0x00, 0x00, 0x06,
   ]
-  push_u16_be(out, 1) // format 1
+  push_u16_be(out, 1)
   push_u16_be(out, num_tracks)
   push_u16_be(out, ppq)
 
-  let us_per_quarter = (60000000.0 / (if proj.bpm < 20.0 { 20.0 } else { proj.bpm })).round().to_int()
+  let tempos = normalize_tempos(proj.tempos, proj.bpm)
 
   let mut ti = 0
   while ti < num_tracks {
     let evs : Array[MidiEventRaw] = []
+    let tr = if ti < proj.tracks.length() {
+      proj.tracks[ti]
+    } else {
+      default_track(ti, "Track \{ti + 1}", 0, 0, None)
+    }
+
+    // Track Name meta event
+    evs.push(MidiEventRaw::{ tick: 0, order: 0, bytes: encode_meta_text(0x03, tr.name) })
+
     if ti == 0 {
-      // Tempo meta event
+      // Time signature meta event FF 58 04 nn dd cc bb
       evs.push(MidiEventRaw::{
         tick: 0,
         order: 0,
-        bytes: [
-          0xFF, 0x51, 0x03,
-          (us_per_quarter >> 16) & 0xFF,
-          (us_per_quarter >> 8) & 0xFF,
-          us_per_quarter & 0xFF,
-        ],
+        bytes: [0xFF, 0x58, 0x04, clamp_int(proj.time_sig_num, 1, 16), den_to_power_of_two(proj.time_sig_den), 24, 8],
       })
-      // Sustain pedal events
-      let mut si = 0
-      while si < proj.sustain.length() {
-        let s = proj.sustain[si]
+      // Full global tempo curve
+      let mut tpi = 0
+      while tpi < tempos.length() {
+        let tp = tempos[tpi]
+        let us = (60000000.0 / clamp_f(tp.bpm, 20.0, 300.0)).round().to_int()
         evs.push(MidiEventRaw::{
-          tick: s.tick,
-          order: 1,
-          bytes: [0xB0, 0x40, if s.down { 127 } else { 0 }],
+          tick: tp.tick,
+          order: 0,
+          bytes: [
+            0xFF, 0x51, 0x03,
+            (us >> 16) & 0xFF,
+            (us >> 8) & 0xFF,
+            us & 0xFF,
+          ],
         })
-        si += 1
+        tpi += 1
       }
     }
 
+    // GM Bank MSB, Program Change, and Channel Volume at tick 0
+    let tr_ch = clamp_int(tr.channel, 0, 15)
+    if tr.bank > 0 {
+      evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xB0 | tr_ch, cc_bank_msb, clamp_int(tr.bank, 0, 127)] })
+    }
+    evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xC0 | tr_ch, clamp_int(tr.program, 0, 127)] })
+    let midi_vol = clamp_int((tr.volume * 100.0).round().to_int(), 0, 127)
+    evs.push(MidiEventRaw::{ tick: 0, order: 1, bytes: [0xB0 | tr_ch, cc_volume, midi_vol] })
+
+    // ControlChange events for this track
+    let mut ci = 0
+    while ci < proj.controls.length() {
+      let c = proj.controls[ci]
+      let belongs = c.track == tr.id || (ti == 0 && find_track(proj, c.track).is_none())
+      if belongs {
+        let ch = clamp_int(c.channel, 0, 15)
+        evs.push(MidiEventRaw::{
+          tick: c.tick,
+          order: 2,
+          bytes: [0xB0 | ch, clamp_int(c.controller, 0, 127), clamp_int(c.value, 0, 127)],
+        })
+      }
+      ci += 1
+    }
+
+    // Note events for this track
     let mut ni = 0
     while ni < proj.notes.length() {
       let note = proj.notes[ni]
-      let target_track = if note.track >= 0 && note.track < num_tracks { note.track } else { 0 }
-      if target_track == ti {
-        let ch = clamp_int(note.channel, 0, 15)
+      let belongs = note.track == tr.id || (ti == 0 && find_track(proj, note.track).is_none())
+      if belongs {
+        let ch = clamp_int(tr.channel, 0, 15)
         let p = clamp_int(note.pitch, 0, 127)
         let vel = clamp_int(note.velocity, 1, 127)
-        evs.push(MidiEventRaw::{
-          tick: note.start_tick,
-          order: 3,
-          bytes: [0x90 | ch, p, vel],
-        })
+        evs.push(MidiEventRaw::{ tick: note.start_tick, order: 4, bytes: [0x90 | ch, p, vel] })
         evs.push(MidiEventRaw::{
           tick: note.start_tick + (if note.duration_ticks > 0 { note.duration_ticks } else { 1 }),
-          order: 2,
+          order: 3,
           bytes: [0x80 | ch, p, 0],
         })
       }
@@ -186,6 +263,31 @@ pub fn encode_smf(proj : Project) -> Array[Int] {
   out
 }
 
+pub fn ints_to_bytes(arr : Array[Int]) -> Bytes {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < arr.length() {
+    sb.write_byte((arr[i] & 0xFF).to_byte())
+    i += 1
+  }
+  sb.to_bytes()
+}
+
+pub fn bytes_to_ints(data : Bytes) -> Array[Int] {
+  let out : Array[Int] = []
+  let n = data.length()
+  let mut i = 0
+  while i < n {
+    out.push(data[i].to_int() & 0xFF)
+    i += 1
+  }
+  out
+}
+
+pub fn encode_smf_bytes(proj : Project) -> Bytes {
+  ints_to_bytes(encode_smf(proj))
+}
+
 struct OpenNote {
   pitch : Int
   channel : Int
@@ -195,27 +297,26 @@ struct OpenNote {
 
 /// Decode a Standard MIDI File (SMF Type 0 or 1) byte array into a Project.
 pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Option[Project] {
-  if data.length() < 14 {
-    return None
-  }
-  if data[0] != 0x4D || data[1] != 0x54 || data[2] != 0x68 || data[3] != 0x64 {
-    return None
-  }
+  if data.length() < 14 { return None }
+  if data[0] != 0x4D || data[1] != 0x54 || data[2] != 0x68 || data[3] != 0x64 { return None }
   let hdr_len = read_u32_be(data, 4)
-  if hdr_len < 6 || 8 + hdr_len > data.length() {
-    return None
-  }
+  if hdr_len < 6 || 8 + hdr_len > data.length() { return None }
   let _fmt = read_u16_be(data, 8)
   let ntrks = read_u16_be(data, 10)
   let division = read_u16_be(data, 12)
   let ppq = if (division & 0x8000) == 0 && division > 0 { division } else { 480 }
 
   let mut pos = 8 + hdr_len
-  let mut bpm = 120.0
+  let tempos : Array[TempoPoint] = []
+  let mut ts_num = 4
+  let mut ts_den = 4
   let notes : Array[Note] = []
-  let sustain : Array[SustainEvent] = []
+  let controls : Array[ControlEvent] = []
   let tracks : Array[Track] = []
-  let mut next_id = 1
+  let regions : Array[Region] = []
+  let mut next_nid = 1
+  let mut next_cid = 1
+  let mut next_rid = 1
   let mut trk_idx = 0
 
   while trk_idx < ntrks && pos + 8 <= data.length() {
@@ -223,20 +324,20 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
     let chunk_len = read_u32_be(data, pos + 4)
     let chunk_start = pos + 8
     let chunk_end = chunk_start + chunk_len
-    if chunk_end > data.length() {
-      break
-    }
+    if chunk_end > data.length() { break }
     pos = chunk_end
-    if !is_mtrk {
-      continue
-    }
+    if !is_mtrk { continue }
 
-    tracks.push(Track::{
-      id: trk_idx,
-      name: if trk_idx == 0 { "Right Hand" } else if trk_idx == 1 { "Left Hand" } else { "Track \{trk_idx + 1}" },
-      muted: false,
-      solo: false,
-    })
+    let mut trk_name = if trk_idx == 0 { "Right Hand" } else if trk_idx == 1 { "Left Hand" } else { "Track \{trk_idx + 1}" }
+    let mut trk_ch = 0
+    let mut trk_bank = 0
+    let mut trk_prog = 0
+    let mut trk_vol = 1.0
+    let mut saw_ch = false
+    let reg_id = next_rid
+    let mut min_tick = 1000000000
+    let mut max_tick = 0
+    let mut trk_note_count = 0
 
     let mut p = chunk_start
     let mut tick = 0
@@ -247,12 +348,9 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
       let (delta, p1) = read_vlq(data, p, chunk_end)
       tick += delta
       p = p1
-      if p >= chunk_end {
-        break
-      }
+      if p >= chunk_end { break }
       let first = data[p] & 0xFF
       if first == 0xFF {
-        // Meta event
         p += 1
         if p >= chunk_end { break }
         let meta_type = data[p] & 0xFF
@@ -262,13 +360,19 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
         if meta_type == 0x51 && mlen == 3 && p + 3 <= chunk_end {
           let us = ((data[p] & 0xFF) << 16) | ((data[p + 1] & 0xFF) << 8) | (data[p + 2] & 0xFF)
           if us > 0 {
-            bpm = 60000000.0 / us.to_double()
+            tempos.push(TempoPoint::{ tick: tick, bpm: 60000000.0 / us.to_double() })
           }
+        } else if meta_type == 0x58 && mlen >= 2 && p + 2 <= chunk_end {
+          ts_num = clamp_int(data[p] & 0xFF, 1, 16)
+          let pow = data[p + 1] & 0x07
+          ts_den = 1 << pow
+        } else if meta_type == 0x03 && mlen > 0 && p + mlen <= chunk_end {
+          let decoded = decode_ascii_slice(data, p, mlen)
+          if decoded.length() > 0 { trk_name = decoded }
         }
         p += mlen
         running_status = 0
       } else if first == 0xF0 || first == 0xF7 {
-        // SysEx
         p += 1
         let (slen, p2) = read_vlq(data, p, chunk_end)
         p = p2 + slen
@@ -283,7 +387,12 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
         }
         let kind = status & 0xF0
         let ch = status & 0x0F
-        if kind == 0xC0 || kind == 0xD0 {
+        if kind == 0xC0 {
+          if p + 1 > chunk_end { break }
+          trk_prog = data[p] & 0x7F
+          if !saw_ch { trk_ch = ch; saw_ch = true }
+          p += 1
+        } else if kind == 0xD0 {
           p += 1
         } else if kind == 0x80 || kind == 0x90 || kind == 0xA0 || kind == 0xB0 || kind == 0xE0 {
           if p + 2 > chunk_end { break }
@@ -291,9 +400,9 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
           let d2 = data[p + 1] & 0x7F
           p += 2
           if kind == 0x90 && d2 > 0 {
+            if !saw_ch { trk_ch = ch; saw_ch = true }
             open.push(OpenNote::{ pitch: d1, channel: ch, start_tick: tick, velocity: d2 })
           } else if kind == 0x80 || (kind == 0x90 && d2 == 0) {
-            // Close earliest matching open note
             let mut oi = 0
             let mut found = -1
             while oi < open.length() {
@@ -306,17 +415,22 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
             if found >= 0 {
               let on = open[found]
               let dur = if tick > on.start_tick { tick - on.start_tick } else { 1 }
+              if on.start_tick < min_tick { min_tick = on.start_tick }
+              if on.start_tick + dur > max_tick { max_tick = on.start_tick + dur }
               notes.push(Note::{
-                id: next_id,
+                id: next_nid,
                 pitch: on.pitch,
                 start_tick: on.start_tick,
                 duration_ticks: dur,
                 velocity: on.velocity,
                 channel: on.channel,
                 track: trk_idx,
+                region_id: reg_id,
+                hand: None,
+                voice: 0,
               })
-              next_id += 1
-              // Remove open[found] preserving order
+              next_nid += 1
+              trk_note_count += 1
               let mut k = found
               while k + 1 < open.length() {
                 open[k] = open[k + 1]
@@ -324,30 +438,93 @@ pub fn decode_smf(data : Array[Int], title~ : String = "Imported MIDI") -> Optio
               }
               let _ = open.pop()
             }
-          } else if kind == 0xB0 && d1 == 64 {
-            sustain.push(SustainEvent::{ tick: tick, down: d2 >= 64 })
+          } else if kind == 0xB0 {
+            if d1 == cc_bank_msb {
+              trk_bank = d2
+            } else if d1 == cc_volume && tick == 0 {
+              trk_vol = clamp_f(d2.to_double() / 100.0, 0.0, 1.5)
+            } else if d1 == cc_sustain {
+              controls.push(ControlEvent::{
+                id: next_cid,
+                tick: tick,
+                controller: cc_sustain,
+                value: d2,
+                channel: ch,
+                track: trk_idx,
+                region_id: reg_id,
+              })
+              next_cid += 1
+            }
           }
         } else {
           break
         }
       }
     }
+
+    let hand_hint : Option[Hand] = if ntrks == 2 && trk_idx == 0 {
+      Some(Hand::Right)
+    } else if ntrks == 2 && trk_idx == 1 {
+      Some(Hand::Left)
+    } else {
+      None
+    }
+
+    tracks.push(Track::{
+      id: trk_idx,
+      name: trk_name,
+      color_idx: trk_idx % 8,
+      channel: trk_ch,
+      muted: false,
+      solo: false,
+      volume: trk_vol,
+      bank: trk_bank,
+      program: trk_prog,
+      default_hand: hand_hint,
+    })
+
+    if trk_note_count > 0 {
+      let r_start = if min_tick < 1000000000 { min_tick } else { 0 }
+      let r_dur = if max_tick > r_start { max_tick - r_start } else { ppq * 4 }
+      regions.push(Region::{
+        id: reg_id,
+        track_id: trk_idx,
+        name: trk_name,
+        start_tick: r_start,
+        duration_ticks: r_dur,
+      })
+      next_rid += 1
+    }
+
     trk_idx += 1
   }
 
   if tracks.length() == 0 {
-    tracks.push(Track::{ id: 0, name: "Piano", muted: false, solo: false })
+    tracks.push(default_track(0, "Piano", 0, 0, None))
   }
+  let norm_tempos = normalize_tempos(tempos, 120.0)
 
   Some(Project::{
     title: title,
     composer: "Imported SMF",
     ppq: ppq,
-    bpm: bpm,
+    bpm: norm_tempos[0].bpm,
+    tempos: norm_tempos,
+    time_sig_num: ts_num,
+    time_sig_den: ts_den,
     split_pitch: 60,
+    visual: default_visual_config(),
     tracks: tracks,
+    regions: regions,
     notes: notes,
-    sustain: sustain,
-    next_note_id: next_id,
+    controls: controls,
+    next_note_id: next_nid,
+    next_control_id: next_cid,
+    next_region_id: next_rid,
+    next_track_id: tracks.length(),
   })
+}
+
+pub fn decode_smf_bytes(data : Bytes, title~ : String = "Imported MIDI") -> Option[Project] {
+  decode_smf(bytes_to_ints(data), title~)
 }

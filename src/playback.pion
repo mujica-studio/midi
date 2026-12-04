@@ -1,10 +1,12 @@
-// Deterministic playback step engine and visual query helpers.
-// Emits exact SynthEvent transitions when advancing time so GPU visuals and audio stay in lockstep.
+// Deterministic multi-channel playback step engine and visual query helpers.
+// Uses exact piecewise Tempo Map timing, track Mute/Solo/Volume/GM Program, and CC 64 Sustain.
 
 pub enum SynthEvent {
-  NoteOn(Int, Int)
-  NoteOff(Int)
-  Sustain(Bool)
+  NoteOn(Int, Int, Int)             // channel, pitch, velocity
+  NoteOff(Int, Int)                 // channel, pitch
+  ControlChange(Int, Int, Int)      // channel, controller, value (0..127)
+  ProgramChange(Int, Int, Int)      // channel, bank, program
+  TrackVolume(Int, Double)          // channel, gain (0.0..1.5)
   AllOff
 }
 
@@ -14,31 +16,108 @@ pub struct ActiveKey {
   pub is_right : Bool
   pub is_live : Bool
   pub age_secs : Double
+  pub track_color : Int
+  pub channel : Int
+  pub voice : Int
 }
 
-/// Evaluate whether sustain pedal is pressed at a given tick.
-pub fn is_sustain_at(proj : Project, tick : Int) -> Bool {
-  let mut down = false
+/// Evaluate exact CC 64 sustain value (0..127) at a given tick across audible tracks.
+pub fn sustain_value_at(proj : Project, tick : Int) -> Int {
+  let mut best_tick = -1
+  let mut best_val = 0
   let mut i = 0
-  while i < proj.sustain.length() {
-    let s = proj.sustain[i]
-    if s.tick <= tick {
-      down = s.down
+  while i < proj.controls.length() {
+    let c = proj.controls[i]
+    if c.controller == cc_sustain && is_track_audible(proj, c.track) {
+      if c.tick <= tick && c.tick >= best_tick {
+        best_tick = c.tick
+        best_val = c.value
+      }
     }
     i += 1
   }
-  down
+  best_val
 }
 
-/// Collect all notes sounding at `pos_secs` from audible tracks.
+/// Evaluate whether damper sustain pedal is engaged (>= 64) at a given tick.
+pub fn is_sustain_at(proj : Project, tick : Int) -> Bool {
+  sustain_value_at(proj, tick) >= 64
+}
+
+/// Return sustain pedal active spans as `(start_tick, end_tick, peak_value)`.
+pub fn sustain_spans(proj : Project) -> Array[(Int, Int, Int)] {
+  // Collect and sort CC 64 events
+  let evs : Array[ControlEvent] = []
+  let mut i = 0
+  while i < proj.controls.length() {
+    if proj.controls[i].controller == cc_sustain {
+      evs.push(proj.controls[i])
+    }
+    i += 1
+  }
+  let mut k = 1
+  while k < evs.length() {
+    let cur = evs[k]
+    let mut j = k - 1
+    while j >= 0 && evs[j].tick > cur.tick {
+      evs[j + 1] = evs[j]
+      j -= 1
+    }
+    evs[j + 1] = cur
+    k += 1
+  }
+
+  let spans : Array[(Int, Int, Int)] = []
+  let mut down = false
+  let mut start_t = 0
+  let mut peak = 0
+  i = 0
+  while i < evs.length() {
+    let e = evs[i]
+    if e.value >= 64 {
+      if !down {
+        down = true
+        start_t = e.tick
+        peak = e.value
+      } else if e.value > peak {
+        peak = e.value
+      }
+    } else if down {
+      spans.push((start_t, e.tick, peak))
+      down = false
+      peak = 0
+    }
+    i += 1
+  }
+  if down {
+    let end_t = project_duration_ticks(proj)
+    spans.push((start_t, if end_t > start_t { end_t } else { start_t + proj.ppq }, peak))
+  }
+  spans
+}
+
+/// Collect initial ProgramChange and TrackVolume events for every track in the project.
+pub fn collect_init_program_events(proj : Project) -> Array[SynthEvent] {
+  let events : Array[SynthEvent] = []
+  let mut i = 0
+  while i < proj.tracks.length() {
+    let tr = proj.tracks[i]
+    events.push(SynthEvent::ProgramChange(tr.channel, tr.bank, tr.program))
+    events.push(SynthEvent::TrackVolume(tr.channel, tr.volume))
+    i += 1
+  }
+  events
+}
+
+/// Collect all notes sounding at `pos_secs` from audible tracks using the global Tempo Map.
 pub fn active_notes_at(proj : Project, pos_secs : Double) -> Array[ActiveKey] {
   let out : Array[ActiveKey] = []
   let mut i = 0
   while i < proj.notes.length() {
     let n = proj.notes[i]
     if is_track_audible(proj, n.track) {
-      let t0 = ticks_to_secs(n.start_tick, proj.ppq, proj.bpm)
-      let t1 = ticks_to_secs(n.start_tick + n.duration_ticks, proj.ppq, proj.bpm)
+      let t0 = project_tick_to_secs(proj, n.start_tick)
+      let t1 = project_tick_to_secs(proj, n.start_tick + n.duration_ticks)
       if pos_secs >= t0 && pos_secs < t1 {
         out.push(ActiveKey::{
           pitch: n.pitch,
@@ -46,6 +125,9 @@ pub fn active_notes_at(proj : Project, pos_secs : Double) -> Array[ActiveKey] {
           is_right: is_right_hand(proj, n),
           is_live: false,
           age_secs: pos_secs - t0,
+          track_color: track_color_for_note(proj, n),
+          channel: n.channel,
+          voice: n.voice,
         })
       }
     }
@@ -55,7 +137,7 @@ pub fn active_notes_at(proj : Project, pos_secs : Double) -> Array[ActiveKey] {
 }
 
 /// Step playback from `prev_secs` to `next_secs` and return all SynthEvents crossed in `(prev_secs, next_secs]`.
-/// When `prev_secs` starts at 0.0 (start of play), includes notes at exact `t == 0.0`.
+/// When `include_start` is true, includes events at exact `t == prev_secs` plus initial program/volume setup.
 pub fn collect_step_events(
   proj : Project,
   prev_secs : Double,
@@ -68,28 +150,59 @@ pub fn collect_step_events(
     return events
   }
 
-  let prev_sustain = is_sustain_at(proj, secs_to_ticks(prev_secs, proj.ppq, proj.bpm))
-  let next_sustain = is_sustain_at(proj, secs_to_ticks(next_secs, proj.ppq, proj.bpm))
-  if prev_sustain != next_sustain {
-    events.push(SynthEvent::Sustain(next_sustain))
+  if include_start {
+    let init = collect_init_program_events(proj)
+    let mut k = 0
+    while k < init.length() {
+      events.push(init[k])
+      k += 1
+    }
   }
 
+  // First-class ControlChange events (e.g. CC 64 Sustain with 0..127 values)
+  let mut ci = 0
+  while ci < proj.controls.length() {
+    let c = proj.controls[ci]
+    if is_track_audible(proj, c.track) {
+      let tc = project_tick_to_secs(proj, c.tick)
+      let hit = if include_start {
+        tc >= prev_secs && tc <= next_secs
+      } else {
+        tc > prev_secs && tc <= next_secs
+      }
+      if hit {
+        events.push(SynthEvent::ControlChange(c.channel, c.controller, c.value))
+      }
+    }
+    ci += 1
+  }
+
+  // Notes across audible tracks (scaled by track volume)
   let mut i = 0
   while i < proj.notes.length() {
     let n = proj.notes[i]
     if is_track_audible(proj, n.track) {
-      let t0 = ticks_to_secs(n.start_tick, proj.ppq, proj.bpm)
-      let t1 = ticks_to_secs(n.start_tick + n.duration_ticks, proj.ppq, proj.bpm)
+      let t0 = project_tick_to_secs(proj, n.start_tick)
+      let t1 = project_tick_to_secs(proj, n.start_tick + n.duration_ticks)
+      let ch = match find_track(proj, n.track) {
+        Some(tr) => tr.channel
+        None => n.channel
+      }
+      let vol_scale = match find_track(proj, n.track) {
+        Some(tr) => tr.volume
+        None => 1.0
+      }
+      let scaled_vel = clamp_int((n.velocity.to_double() * vol_scale).round().to_int(), 1, 127)
       let hit_start = if include_start {
         t0 >= prev_secs && t0 <= next_secs
       } else {
         t0 > prev_secs && t0 <= next_secs
       }
       if hit_start {
-        events.push(SynthEvent::NoteOn(n.pitch, n.velocity))
+        events.push(SynthEvent::NoteOn(ch, n.pitch, scaled_vel))
       }
       if t1 > prev_secs && t1 <= next_secs {
-        events.push(SynthEvent::NoteOff(n.pitch))
+        events.push(SynthEvent::NoteOff(ch, n.pitch))
       }
     }
     i += 1

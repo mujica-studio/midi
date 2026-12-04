@@ -1,5 +1,6 @@
-// Built-in expressive classical piano demo pieces so Perform Stage, Piano Roll,
-// and Web Audio synth feel musical right out of the box.
+// Built-in expressive classical piano demo pieces with multi-track GM instruments,
+// Regions, CC 64 Sustain curves, and Tempo Maps so Perform Stage, Tracks, Piano Roll,
+// Mixer, Event List, and Audio Synth feel musical right out of the box.
 
 fn push_note(
   notes : Array[Note],
@@ -9,6 +10,8 @@ fn push_note(
   dur_ticks : Int,
   vel : Int,
   track : Int,
+  region_id : Int,
+  hand : Option[Hand],
 ) -> Unit {
   let id = next_id[0]
   next_id[0] = id + 1
@@ -18,51 +21,74 @@ fn push_note(
     start_tick: start_tick,
     duration_ticks: dur_ticks,
     velocity: vel,
-    channel: 0,
+    channel: track,
     track: track,
+    region_id: region_id,
+    hand: hand,
+    voice: 0,
   })
 }
 
-/// Demo 0: "Nocturne in E-flat" — lyrical cantabile melody over flowing LH arpeggios.
+fn push_sustain(
+  controls : Array[ControlEvent],
+  next_cid : Array[Int],
+  tick : Int,
+  value : Int,
+  track : Int,
+  region_id : Int,
+) -> Unit {
+  let id = next_cid[0]
+  next_cid[0] = id + 1
+  controls.push(ControlEvent::{
+    id: id,
+    tick: tick,
+    controller: cc_sustain,
+    value: value,
+    channel: track,
+    track: track,
+    region_id: region_id,
+  })
+}
+
+/// Demo 0: "Nocturne in E-flat" — lyrical cantabile melody over flowing LH arpeggios
+/// with subtle rubato tempo curve and pedaling.
 pub fn demo_nocturne() -> Project {
   let ppq = 480
   let notes : Array[Note] = []
-  let sustain : Array[SustainEvent] = []
+  let controls : Array[ControlEvent] = []
   let next_id = [1]
+  let next_cid = [1]
 
-  // 8 bars in 4/4 (16 beats per phrase, 32 beats total)
-  // Chord progression: EbMaj7 -> Cm9 -> AbMaj7 -> Bb7sus4 -> EbMaj7 -> Gm7 -> Fm9 -> Bb13
   let lh_chords = [
-    [39, 46, 51, 55, 58, 55, 51, 46], // Eb
-    [36, 43, 48, 51, 55, 51, 48, 43], // Cm
-    [44, 51, 56, 60, 63, 60, 56, 51], // Ab
-    [34, 41, 46, 51, 53, 51, 46, 41], // Bb7sus4
-    [39, 46, 51, 55, 58, 62, 58, 55], // EbMaj7
-    [43, 50, 55, 58, 62, 58, 55, 50], // Gm7
-    [41, 48, 53, 56, 60, 56, 53, 48], // Fm7
-    [34, 41, 46, 50, 56, 53, 50, 46], // Bb7
+    [39, 46, 51, 55, 58, 55, 51, 46],
+    [36, 43, 48, 51, 55, 51, 48, 43],
+    [44, 51, 56, 60, 63, 60, 56, 51],
+    [34, 41, 46, 51, 53, 51, 46, 41],
+    [39, 46, 51, 55, 58, 62, 58, 55],
+    [43, 50, 55, 58, 62, 58, 55, 50],
+    [41, 48, 53, 56, 60, 56, 53, 48],
+    [34, 41, 46, 50, 56, 53, 50, 46],
   ]
 
   let mut bar = 0
   while bar < lh_chords.length() {
     let bar_tick = bar * ppq * 4
-    sustain.push(SustainEvent::{ tick: bar_tick + 20, down: true })
-    sustain.push(SustainEvent::{ tick: bar_tick + ppq * 4 - 40, down: false })
+    let lh_reg = if bar < 4 { 2 } else { 4 }
+    push_sustain(controls, next_cid, bar_tick + 20, 127, 1, lh_reg)
+    push_sustain(controls, next_cid, bar_tick + ppq * 4 - 40, 0, 1, lh_reg)
     let arp = lh_chords[bar]
     let mut step = 0
     while step < 8 {
       let p = arp[step]
       let vel = if step == 0 { 84 } else if step == 4 { 72 } else { 62 }
       let dur = if step == 0 { ppq * 2 } else { ppq / 2 + 60 }
-      push_note(notes, next_id, p, bar_tick + step * (ppq / 2), dur, vel, 1)
+      push_note(notes, next_id, p, bar_tick + step * (ppq / 2), dur, vel, 1, lh_reg, Some(Hand::Left))
       step += 1
     }
     bar += 1
   }
 
-  // Expressive right-hand cantabile melody + harmonic thirds/sixths
   let rh : Array[(Int, Int, Int, Int)] = [
-    // (start_eighth, dur_eighths, pitch, velocity)
     (0, 3, 70, 88),
     (3, 1, 79, 96),
     (4, 2, 77, 86),
@@ -78,7 +104,6 @@ pub fn demo_nocturne() -> Project {
     (24, 2, 79, 90),
     (26, 2, 77, 86),
     (28, 4, 74, 84),
-    // Phrase 2 — higher harmonic bloom
     (32, 2, 79, 94),
     (32, 2, 75, 72),
     (34, 2, 82, 98),
@@ -104,81 +129,97 @@ pub fn demo_nocturne() -> Project {
   let mut i = 0
   while i < rh.length() {
     let (se, de, p, v) = rh[i]
-    push_note(notes, next_id, p, se * (ppq / 2), de * (ppq / 2) - 20, v, 0)
+    let rh_reg = if se < 32 { 1 } else { 3 }
+    push_note(notes, next_id, p, se * (ppq / 2), de * (ppq / 2) - 20, v, 0, rh_reg, Some(Hand::Right))
     i += 1
   }
 
-  // Final cadence Eb chord
   let end_tick = 8 * ppq * 4
-  sustain.push(SustainEvent::{ tick: end_tick + 10, down: true })
-  sustain.push(SustainEvent::{ tick: end_tick + ppq * 4 - 30, down: false })
-  push_note(notes, next_id, 39, end_tick, ppq * 4 - 40, 86, 1)
-  push_note(notes, next_id, 51, end_tick + 30, ppq * 4 - 70, 74, 1)
-  push_note(notes, next_id, 67, end_tick + 60, ppq * 4 - 100, 80, 0)
-  push_note(notes, next_id, 70, end_tick + 90, ppq * 4 - 130, 84, 0)
-  push_note(notes, next_id, 75, end_tick + 120, ppq * 4 - 160, 92, 0)
+  push_sustain(controls, next_cid, end_tick + 10, 127, 1, 4)
+  push_sustain(controls, next_cid, end_tick + ppq * 4 - 30, 0, 1, 4)
+  push_note(notes, next_id, 39, end_tick, ppq * 4 - 40, 86, 1, 4, Some(Hand::Left))
+  push_note(notes, next_id, 51, end_tick + 30, ppq * 4 - 70, 74, 1, 4, Some(Hand::Left))
+  push_note(notes, next_id, 67, end_tick + 60, ppq * 4 - 100, 80, 0, 3, Some(Hand::Right))
+  push_note(notes, next_id, 70, end_tick + 90, ppq * 4 - 130, 84, 0, 3, Some(Hand::Right))
+  push_note(notes, next_id, 75, end_tick + 120, ppq * 4 - 160, 92, 0, 3, Some(Hand::Right))
+
+  let tempos = [
+    TempoPoint::{ tick: 0, bpm: 84.0 },
+    TempoPoint::{ tick: 4 * ppq * 4, bpm: 88.0 },
+    TempoPoint::{ tick: 8 * ppq * 4, bpm: 74.0 },
+  ]
 
   Project::{
     title: "Nocturne in E-flat",
     composer: "Demo Concert Study",
     ppq: ppq,
     bpm: 84.0,
+    tempos: tempos,
+    time_sig_num: 4,
+    time_sig_den: 4,
     split_pitch: 60,
+    visual: default_visual_config(),
     tracks: [
-      Track::{ id: 0, name: "Right Hand", muted: false, solo: false },
-      Track::{ id: 1, name: "Left Hand", muted: false, solo: false },
+      default_track(0, "Right Hand", 0, 0, Some(Hand::Right)),
+      default_track(1, "Left Hand", 1, 0, Some(Hand::Left)),
+    ],
+    regions: [
+      Region::{ id: 1, track_id: 0, name: "Theme A (RH)", start_tick: 0, duration_ticks: 4 * ppq * 4 },
+      Region::{ id: 2, track_id: 1, name: "Arpeggio A (LH)", start_tick: 0, duration_ticks: 4 * ppq * 4 },
+      Region::{ id: 3, track_id: 0, name: "Bloom & Cadence (RH)", start_tick: 4 * ppq * 4, duration_ticks: 5 * ppq * 4 },
+      Region::{ id: 4, track_id: 1, name: "Arpeggio B (LH)", start_tick: 4 * ppq * 4, duration_ticks: 5 * ppq * 4 },
     ],
     notes: notes,
-    sustain: sustain,
+    controls: controls,
     next_note_id: next_id[0],
+    next_control_id: next_cid[0],
+    next_region_id: 5,
+    next_track_id: 2,
   }
 }
 
 /// Demo 1: "Moonlight Cascade" — hypnotic triplet waves in C# minor.
 pub fn demo_moonlight() -> Project {
   let ppq = 480
-  let trip = ppq / 3 // 160 ticks per triplet eighth
+  let trip = ppq / 3
   let notes : Array[Note] = []
-  let sustain : Array[SustainEvent] = []
+  let controls : Array[ControlEvent] = []
   let next_id = [1]
+  let next_cid = [1]
 
-  // 8 bars of 4/4 = 12 triplets per bar
   let bass_roots = [37, 35, 33, 32, 37, 32, 37, 37]
   let triads = [
-    [56, 61, 64], // C#m
-    [56, 61, 64], // C#m/B
-    [57, 61, 64], // A
-    [56, 60, 63], // G#7 (enharmonic C/D#)
-    [56, 61, 64], // C#m
-    [56, 63, 66], // G#7
-    [56, 61, 64], // C#m
-    [56, 61, 64], // C#m
+    [56, 61, 64],
+    [56, 61, 64],
+    [57, 61, 64],
+    [56, 60, 63],
+    [56, 61, 64],
+    [56, 63, 66],
+    [56, 61, 64],
+    [56, 61, 64],
   ]
 
   let mut bar = 0
   while bar < 8 {
     let bar_tick = bar * ppq * 4
-    sustain.push(SustainEvent::{ tick: bar_tick + 10, down: true })
-    sustain.push(SustainEvent::{ tick: bar_tick + ppq * 4 - 30, down: false })
+    push_sustain(controls, next_cid, bar_tick + 10, 127, 1, 2)
+    push_sustain(controls, next_cid, bar_tick + ppq * 4 - 30, 0, 1, 2)
 
-    // Deep bass octave
     let b = bass_roots[bar]
-    push_note(notes, next_id, b, bar_tick, ppq * 4 - 40, 74, 1)
-    push_note(notes, next_id, b + 12, bar_tick, ppq * 4 - 40, 68, 1)
+    push_note(notes, next_id, b, bar_tick, ppq * 4 - 40, 74, 1, 2, Some(Hand::Left))
+    push_note(notes, next_id, b + 12, bar_tick, ppq * 4 - 40, 68, 1, 2, Some(Hand::Left))
 
-    // 12 rolling triplets
     let tri = triads[bar]
     let mut t = 0
     while t < 12 {
       let p = tri[t % 3]
       let vel = 54 + (t % 3) * 5
-      push_note(notes, next_id, p, bar_tick + t * trip, trip + 30, vel, 0)
+      push_note(notes, next_id, p, bar_tick + t * trip, trip + 30, vel, 0, 1, Some(Hand::Right))
       t += 1
     }
     bar += 1
   }
 
-  // Soaring soprano dotted melody entering bar 3
   let melody : Array[(Int, Int, Int, Int)] = [
     (2 * ppq * 4 + ppq * 3, ppq, 68, 86),
     (3 * ppq * 4, ppq * 3, 68, 92),
@@ -193,35 +234,52 @@ pub fn demo_moonlight() -> Project {
   let mut i = 0
   while i < melody.length() {
     let (st, dur, p, v) = melody[i]
-    push_note(notes, next_id, p, st, dur - 20, v, 0)
+    push_note(notes, next_id, p, st, dur - 20, v, 0, 1, Some(Hand::Right))
     i += 1
   }
 
+  let vis = default_visual_config()
   Project::{
     title: "Moonlight Cascade",
     composer: "Adagio Sostenuto",
     ppq: ppq,
     bpm: 64.0,
+    tempos: [TempoPoint::{ tick: 0, bpm: 64.0 }],
+    time_sig_num: 4,
+    time_sig_den: 4,
     split_pitch: 56,
+    visual: VisualConfig::{
+      aspect: vis.aspect, resolution: vis.resolution, theme: StageTheme::Aurora,
+      color_mode: vis.color_mode, fps: vis.fps, look_ahead_secs: vis.look_ahead_secs,
+      glow: vis.glow, particles: vis.particles, bloom: vis.bloom,
+      show_sustain_wash: vis.show_sustain_wash, hand_split_key: 56,
+    },
     tracks: [
-      Track::{ id: 0, name: "Treble & Waves", muted: false, solo: false },
-      Track::{ id: 1, name: "Bass Octaves", muted: false, solo: false },
+      default_track(0, "Treble & Waves", 0, 0, Some(Hand::Right)),
+      default_track(1, "Bass Octaves", 1, 48, Some(Hand::Left)),
+    ],
+    regions: [
+      Region::{ id: 1, track_id: 0, name: "Triplet Waves", start_tick: 0, duration_ticks: 8 * ppq * 4 },
+      Region::{ id: 2, track_id: 1, name: "C#m Bass Pad", start_tick: 0, duration_ticks: 8 * ppq * 4 },
     ],
     notes: notes,
-    sustain: sustain,
+    controls: controls,
     next_note_id: next_id[0],
+    next_control_id: next_cid[0],
+    next_region_id: 3,
+    next_track_id: 2,
   }
 }
 
 /// Demo 2: "Waterfall Etude" — vibrant high-density 16th-note concert cascade.
 pub fn demo_waterfall() -> Project {
   let ppq = 480
-  let s16 = ppq / 4 // 120 ticks
+  let s16 = ppq / 4
   let notes : Array[Note] = []
-  let sustain : Array[SustainEvent] = []
+  let controls : Array[ControlEvent] = []
   let next_id = [1]
+  let next_cid = [1]
 
-  // 4 sweeping chords: Cmaj9 -> Am9 -> Fmaj7#11 -> G13
   let chords = [
     [48, 55, 60, 62, 64, 67, 71, 72, 74, 76, 79, 83, 84, 79, 76, 72],
     [45, 52, 57, 59, 60, 64, 67, 69, 71, 72, 76, 79, 81, 76, 72, 69],
@@ -235,19 +293,20 @@ pub fn demo_waterfall() -> Project {
     while c < chords.length() {
       let bar_idx = rep * 4 + c
       let bar_tick = bar_idx * ppq * 4
-      sustain.push(SustainEvent::{ tick: bar_tick + 10, down: true })
-      sustain.push(SustainEvent::{ tick: bar_tick + ppq * 4 - 20, down: false })
+      push_sustain(controls, next_cid, bar_tick + 10, 127, 1, 2)
+      push_sustain(controls, next_cid, bar_tick + ppq * 4 - 20, 0, 1, 2)
       let seq = chords[c]
-      // Bass pulse on beats 1 and 3
-      push_note(notes, next_id, seq[0] - 12, bar_tick, ppq * 2 - 20, 96, 1)
-      push_note(notes, next_id, seq[0], bar_tick + ppq * 2, ppq * 2 - 20, 86, 1)
+      push_note(notes, next_id, seq[0] - 12, bar_tick, ppq * 2 - 20, 96, 1, 2, Some(Hand::Left))
+      push_note(notes, next_id, seq[0], bar_tick + ppq * 2, ppq * 2 - 20, 86, 1, 2, Some(Hand::Left))
 
       let mut step = 0
       while step < 16 {
         let p = seq[step]
         let track = if p >= 60 { 0 } else { 1 }
+        let reg = if track == 0 { 1 } else { 2 }
+        let hand = if track == 0 { Some(Hand::Right) } else { Some(Hand::Left) }
         let vel = 72 + ((step * 7) % 30)
-        push_note(notes, next_id, p, bar_tick + step * s16, s16 * 2, vel, track)
+        push_note(notes, next_id, p, bar_tick + step * s16, s16 * 2, vel, track, reg, hand)
         step += 1
       }
       c += 1
@@ -260,14 +319,25 @@ pub fn demo_waterfall() -> Project {
     composer: "Vivace Arpeggio",
     ppq: ppq,
     bpm: 112.0,
+    tempos: [TempoPoint::{ tick: 0, bpm: 112.0 }],
+    time_sig_num: 4,
+    time_sig_den: 4,
     split_pitch: 60,
+    visual: default_visual_config(),
     tracks: [
-      Track::{ id: 0, name: "Right Hand", muted: false, solo: false },
-      Track::{ id: 1, name: "Left Hand", muted: false, solo: false },
+      default_track(0, "Right Hand", 0, 1, Some(Hand::Right)),
+      default_track(1, "Left Hand", 1, 4, Some(Hand::Left)),
+    ],
+    regions: [
+      Region::{ id: 1, track_id: 0, name: "Cascade Treble", start_tick: 0, duration_ticks: 8 * ppq * 4 },
+      Region::{ id: 2, track_id: 1, name: "Cascade Bass", start_tick: 0, duration_ticks: 8 * ppq * 4 },
     ],
     notes: notes,
-    sustain: sustain,
+    controls: controls,
     next_note_id: next_id[0],
+    next_control_id: next_cid[0],
+    next_region_id: 3,
+    next_track_id: 2,
   }
 }
 

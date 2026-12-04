@@ -1,93 +1,194 @@
-// Unit tests for mujica_midi: model, demos, SMF MIDI round-trip, undo/redo, and playback events.
+// Comprehensive unit tests for mujica_midi v0.2.0:
+// model, piecewise tempo curve, GM catalog, SMF Type 1 roundtrip,
+// full editor ops (notes/CC64/tracks/regions/tempo/undo-preview), recorder, and JSON serialization.
 
-test "demo pieces load with valid durations, tracks, and sustain" {
+test "demo pieces load with tempo maps, regions, GM tracks, and CC64 controls" {
   let p0 = demo_by_index(0)
   let p1 = demo_by_index(1)
   let p2 = demo_by_index(2)
   debug_assert(p0.notes.length() > 60, "nocturne has rich note count")
   debug_assert(p1.notes.length() > 100, "moonlight has rolling triplets")
   debug_assert(p2.notes.length() > 120, "waterfall has 16th cascade")
+  debug_assert(p0.tempos.length() == 3, "nocturne has 3-point rubato tempo curve")
+  debug_assert(p0.regions.length() == 4, "nocturne has 4 regions across 2 tracks")
+  debug_assert(p0.controls.length() >= 18, "nocturne has CC64 sustain control events")
   debug_assert(project_duration_secs(p0) > 15.0, "nocturne duration > 15s")
-  debug_assert(p0.sustain.length() >= 16, "nocturne has sustain pedal events")
-  debug_assert(pitch_name(60) == "C4", "MIDI 60 is C4")
-  debug_assert(pitch_name(21) == "A0", "MIDI 21 is A0")
-  debug_assert(pitch_name(108) == "C8", "MIDI 108 is C8")
+  debug_assert(pitch_name(60) == "C4" && pitch_name(21) == "A0" && pitch_name(108) == "C8", "pitch names")
   debug_assert(is_black_key(61) && !is_black_key(60), "C#4 black, C4 white")
   debug_assert(format_timecode(65.42) == "1:05.4", "timecode formatting")
+  debug_assert(format_bar_beat(p0, 480 * 5) == "2.2.1", "bar.beat.sub formatting")
+  debug_assert(gm_program_name(0, 0) == "Acoustic Grand Piano", "GM 0 name")
+  debug_assert(gm_program_name(0, 48) == "String Ensemble 1", "GM 48 name")
+  debug_assert(gm_family_name(0) == "Piano", "GM family 0")
 }
 
-test "SMF Type 1 MIDI encode and decode round-trip preserves notes, tempo, and sustain" {
+test "piecewise tempo map converts tick <-> secs accurately" {
+  let base = demo_moonlight()
+  // Segment 1: tick 0..1920 at 60 BPM (4 beats = 4.0s)
+  // Segment 2: tick 1920..3840 at 120 BPM (4 beats = 2.0s) => total 6.0s
+  let p = upsert_tempo_point(set_project_bpm(base, 60.0), 1920, 120.0)
+  let t1 = project_tick_to_secs(p, 1920)
+  let t2 = project_tick_to_secs(p, 3840)
+  debug_assert((t1 - 4.0).abs() < 0.001, "first 4 beats at 60 BPM = 4.0s")
+  debug_assert((t2 - 6.0).abs() < 0.001, "next 4 beats at 120 BPM = 6.0s total")
+  let back_tick = project_secs_to_tick(p, 5.0)
+  debug_assert((back_tick - 2880).abs() <= 1, "5.0s maps back to tick 2880")
+  debug_assert((bpm_at_tick(p, 1000) - 60.0).abs() < 0.01, "bpm before change is 60")
+  debug_assert((bpm_at_tick(p, 2000) - 120.0).abs() < 0.01, "bpm after change is 120")
+}
+
+test "SMF Type 1 MIDI encode and decode round-trip preserves notes, multi-tempo, GM programs, and CC64" {
   let orig = demo_nocturne()
-  let bytes = encode_smf(orig)
-  debug_assert(bytes.length() > 200, "encoded SMF has payload")
-  match decode_smf(bytes, title="Roundtrip") {
+  let orig2 = set_track_program(orig, 1, 0, 48)
+  let bytes = encode_smf_bytes(orig2)
+  debug_assert(bytes.length() > 250, "encoded SMF Bytes has payload")
+  match decode_smf_bytes(bytes, title="Roundtrip") {
     Some(decoded) => {
-      debug_assert(decoded.ppq == orig.ppq, "PPQ preserved")
-      debug_assert(decoded.notes.length() == orig.notes.length(), "exact note count preserved")
-      debug_assert(decoded.sustain.length() == orig.sustain.length(), "sustain events preserved")
-      let bpm_diff = if decoded.bpm > orig.bpm { decoded.bpm - orig.bpm } else { orig.bpm - decoded.bpm }
-      debug_assert(bpm_diff < 0.05, "BPM preserved within 0.05")
+      debug_assert(decoded.ppq == orig2.ppq, "PPQ preserved")
+      debug_assert(decoded.notes.length() == orig2.notes.length(), "exact note count preserved")
+      debug_assert(decoded.controls.length() == orig2.controls.length(), "CC64 controls preserved")
+      debug_assert(decoded.tempos.length() == orig2.tempos.length(), "multi-point tempo curve preserved")
+      debug_assert(decoded.tracks.length() == 2 && decoded.tracks[1].program == 48, "GM program preserved")
+      debug_assert(decoded.regions.length() == 2, "auto-created regions on import")
+      let bpm_diff = (decoded.bpm - orig2.bpm).abs()
+      debug_assert(bpm_diff < 0.05, "initial BPM preserved")
     }
-    None => debug_assert(false, "decode_smf must succeed on encoded bytes")
+    None => debug_assert(false, "decode_smf_bytes must succeed")
   }
 }
 
-test "editor undo/redo, add/delete, transpose, quantize, and track mute" {
+test "editor ops: notes, preview/commit undo, regions split/join, CC64, tracks, quantize strength" {
   let mut proj = demo_nocturne()
   let hist = EditorHistory::new()
   let orig_count = proj.notes.length()
 
   hist.push_undo(proj)
   proj = add_note_to_project(proj, 72, 240, 480, 100, 0)
-  debug_assert(proj.notes.length() == orig_count + 1, "note added")
-  debug_assert(hist.can_undo(), "can undo after add")
-
   let added_id = proj.notes[proj.notes.length() - 1].id
-  hist.push_undo(proj)
-  proj = delete_note_by_id(proj, added_id)
-  debug_assert(proj.notes.length() == orig_count, "note deleted")
+  debug_assert(proj.notes.length() == orig_count + 1, "note added")
+
+  // Drag preview + commit should yield a single undo entry
+  hist.begin_preview(proj)
+  proj = move_notes(proj, [added_id], 120, 2)
+  proj = resize_notes(proj, [added_id], 240, 60)
+  proj = set_notes_velocity(proj, [added_id], 118)
+  proj = set_notes_hand(proj, [added_id], Some(Hand::Left))
+  proj = set_notes_voice(proj, [added_id], 2)
+  hist.commit_preview()
+  let moved = proj.notes[proj.notes.length() - 1]
+  debug_assert(moved.pitch == 74 && moved.start_tick == 360 && moved.duration_ticks == 720, "move + resize")
+  debug_assert(moved.velocity == 118 && moved.voice == 2, "velocity + voice")
 
   match hist.undo(proj) {
     Some(prev) => {
       proj = prev
-      debug_assert(proj.notes.length() == orig_count + 1, "undo restores added note")
-      debug_assert(hist.can_redo(), "can redo after undo")
+      let restored = proj.notes[proj.notes.length() - 1]
+      debug_assert(restored.pitch == 72 && restored.start_tick == 240, "single undo reverses whole preview")
     }
-    None => debug_assert(false, "undo should succeed")
+    None => debug_assert(false, "undo preview must succeed")
   }
 
-  match hist.redo(proj) {
-    Some(next) => {
-      proj = next
-      debug_assert(proj.notes.length() == orig_count, "redo re-deletes note")
-    }
-    None => debug_assert(false, "redo should succeed")
-  }
+  // Quantize with 50% strength
+  let q = quantize_notes(proj, [added_id], 480, 0.5)
+  debug_assert(q.notes[q.notes.length() - 1].start_tick == 360, "50% quantize moves 240 -> 360 toward 480")
 
-  let transposed = transpose_project(proj, 2)
-  debug_assert(transposed.notes[0].pitch == proj.notes[0].pitch + 2, "transpose +2")
+  // Region split, move, and join
+  let r_count = proj.regions.length()
+  let split_p = split_region(proj, 1, 2 * 480 * 4)
+  debug_assert(split_p.regions.length() == r_count + 1, "region split adds 1 region")
+  let new_rid = split_p.regions[1].id
+  let joined_p = join_regions(split_p, 1, new_rid)
+  debug_assert(joined_p.regions.length() == r_count, "region join restores count")
 
-  let quantized = quantize_project(proj, 240)
-  debug_assert(quantized.notes[0].start_tick % 240 == 0, "quantized to 8th grid")
+  // Track mute/solo/add/remove
+  let t_added = add_track(proj, "Strings", 2, 48, None)
+  debug_assert(t_added.tracks.length() == 3, "track added")
+  let soloed = toggle_track_solo(t_added, 2)
+  debug_assert(is_track_audible(soloed, 2) && !is_track_audible(soloed, 0), "solo mutes other tracks")
+  let removed = remove_track(t_added, t_added.tracks[2].id)
+  debug_assert(removed.tracks.length() == 2, "track removed")
 
-  let muted = toggle_track_mute(proj, 1)
-  debug_assert(!is_track_audible(muted, 1) && is_track_audible(muted, 0), "track 1 muted")
+  // Sustain CC64 edit
+  let sus_p = set_sustain_point(proj, 1000, 96, 0, tolerance_ticks=30)
+  debug_assert(sustain_value_at(sus_p, 1010) == 96, "CC64 sustain point takes effect")
 }
 
-test "playback collects NoteOn/NoteOff and respects muted tracks" {
+test "live recorder captures notes and seeded sustain into a new region" {
+  let proj = demo_moonlight()
+  let rec = Recorder::new()
+  rec.start(10.0)
+  rec.seed_sustain(127)
+  rec.note_on(60, 95, 10.2)
+  rec.note_on(64, 88, 10.4)
+  rec.note_off(60, 10.9)
+  rec.sustain(false, 11.1)
+  match rec.finish_into_project(11.5, proj, 0, punch_in_secs=1.0) {
+    Some(updated) => {
+      debug_assert(updated.notes.length() == proj.notes.length() + 2, "2 recorded notes committed")
+      debug_assert(updated.regions.length() == proj.regions.length() + 1, "recording creates new region")
+      debug_assert(updated.controls.length() == proj.controls.length() + 2, "seeded sustain + off committed")
+    }
+    None => debug_assert(false, "finish_into_project must return Some")
+  }
+}
+
+test "JSON serialization roundtrip for StudioSettings and full .mujica Project" {
+  let s = StudioSettings::{
+    theme_idx: 2,
+    aspect_idx: 1,
+    color_mode_idx: 1,
+    bloom_pct: 64.0,
+    glow_pct: 80.0,
+    particles_pct: 90.0,
+    look_ahead_secs: 3.25,
+    master_volume: 0.9,
+    key_octave: 5,
+    inspector_open: false,
+    library_open: true,
+  }
+  let sj = encode_settings_json(s)
+  match decode_settings_json(sj) {
+    Some(s2) => {
+      debug_assert(s2.theme_idx == 2 && s2.aspect_idx == 1 && s2.color_mode_idx == 1, "indices preserved")
+      debug_assert(s2.key_octave == 5 && !s2.inspector_open && s2.library_open, "octave & drawers preserved")
+      debug_assert((s2.look_ahead_secs - 3.25).abs() < 0.01 && (s2.bloom_pct - 64.0).abs() < 0.1, "floats preserved")
+    }
+    None => debug_assert(false, "decode_settings_json must succeed")
+  }
+
+  let orig = demo_nocturne()
+  let pj = encode_project_json(orig)
+  match decode_project_json(pj) {
+    Some(p2) => {
+      debug_assert(p2.title == orig.title && p2.ppq == orig.ppq, "title & ppq preserved")
+      debug_assert(p2.tempos.length() == orig.tempos.length(), "tempos preserved")
+      debug_assert(p2.tracks.length() == orig.tracks.length(), "tracks preserved")
+      debug_assert(p2.regions.length() == orig.regions.length(), "regions preserved")
+      debug_assert(p2.notes.length() == orig.notes.length(), "notes preserved")
+      debug_assert(p2.controls.length() == orig.controls.length(), "controls preserved")
+    }
+    None => debug_assert(false, "decode_project_json must succeed")
+  }
+}
+
+test "playback collects multi-channel NoteOn/CC64/ProgramChange events" {
   let proj = demo_nocturne()
+  let init = collect_init_program_events(proj)
+  debug_assert(init.length() == 4, "2 tracks emit 2 ProgramChange + 2 TrackVolume")
   let evs = collect_step_events(proj, 0.0, 0.5, true)
   let mut note_on_count = 0
+  let mut cc_count = 0
   let mut i = 0
   while i < evs.length() {
     match evs[i] {
-      SynthEvent::NoteOn(_, _) => note_on_count += 1
+      SynthEvent::NoteOn(_, _, _) => note_on_count += 1
+      SynthEvent::ControlChange(_, _, _) => cc_count += 1
       _ => ()
     }
     i += 1
   }
   debug_assert(note_on_count >= 2, "first 0.5s triggers initial notes")
-
+  debug_assert(cc_count >= 1, "first 0.5s triggers initial CC64 sustain")
   let active = active_notes_at(proj, 0.1)
-  debug_assert(active.length() >= 2, "active_notes_at sees sounding notes at 0.1s")
+  debug_assert(active.length() >= 2, "active_notes_at sees sounding notes")
 }

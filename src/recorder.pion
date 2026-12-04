@@ -1,0 +1,301 @@
+// Live MIDI performance recorder (notes + first-class CC 64 sustain pedal).
+// Aligned with Surf's surf-core/src/recorder.rs: captures raw key-down/up times
+// and CC transitions, supports pre-held sustain seeding, and commits as a new Region.
+
+pub struct RecordedNote {
+  pub pitch : Int
+  pub velocity : Int
+  pub start_secs : Double
+  pub end_secs : Double
+}
+
+pub struct RecordedControl {
+  pub controller : Int
+  pub value : Int
+  pub time_secs : Double
+}
+
+struct ActiveRecNote {
+  pitch : Int
+  velocity : Int
+  start_secs : Double
+}
+
+pub struct Recorder {
+  pub mut recording : Bool
+  pub mut start_secs : Double
+  pub mut initial_sustain : Int
+  pub mut sustain_value : Int
+  active : Array[ActiveRecNote]
+  pub notes : Array[RecordedNote]
+  pub controls : Array[RecordedControl]
+}
+
+pub fn Recorder::new() -> Recorder {
+  Recorder::{
+    recording: false,
+    start_secs: 0.0,
+    initial_sustain: 0,
+    sustain_value: 0,
+    active: [],
+    notes: [],
+    controls: [],
+  }
+}
+
+pub fn Recorder::is_recording(self : Recorder) -> Bool {
+  self.recording
+}
+
+pub fn Recorder::start(self : Recorder, now_secs : Double) -> Unit {
+  self.recording = true
+  self.start_secs = now_secs
+  self.initial_sustain = 0
+  self.sustain_value = 0
+  while self.active.length() > 0 { let _ = self.active.pop() }
+  while self.notes.length() > 0 { let _ = self.notes.pop() }
+  while self.controls.length() > 0 { let _ = self.controls.pop() }
+}
+
+pub fn Recorder::seed_sustain(self : Recorder, value : Int) -> Unit {
+  if !self.recording { return }
+  let v = clamp_int(value, 0, 127)
+  self.initial_sustain = v
+  self.sustain_value = v
+}
+
+pub fn Recorder::elapsed(self : Recorder, now_secs : Double) -> Double {
+  if !self.recording { return 0.0 }
+  let d = now_secs - self.start_secs
+  if d < 0.0 { 0.0 } else { d }
+}
+
+pub fn Recorder::note_on(self : Recorder, pitch : Int, velocity : Int, now_secs : Double) -> Unit {
+  if !self.recording { return }
+  let p = clamp_int(pitch, 0, 127)
+  let v = clamp_int(velocity, 1, 127)
+  let offset = self.elapsed(now_secs)
+  // Retrigger closes any already-open note of the same pitch
+  let mut i = 0
+  while i < self.active.length() {
+    if self.active[i].pitch == p {
+      let old = self.active[i]
+      let end_s = if offset > old.start_secs + 0.01 { offset } else { old.start_secs + 0.01 }
+      self.notes.push(RecordedNote::{
+        pitch: old.pitch,
+        velocity: old.velocity,
+        start_secs: old.start_secs,
+        end_secs: end_s,
+      })
+      let mut k = i
+      while k + 1 < self.active.length() {
+        self.active[k] = self.active[k + 1]
+        k += 1
+      }
+      let _ = self.active.pop()
+      break
+    }
+    i += 1
+  }
+  self.active.push(ActiveRecNote::{ pitch: p, velocity: v, start_secs: offset })
+}
+
+pub fn Recorder::note_off(self : Recorder, pitch : Int, now_secs : Double) -> Unit {
+  if !self.recording { return }
+  let p = clamp_int(pitch, 0, 127)
+  let offset = self.elapsed(now_secs)
+  let mut i = 0
+  while i < self.active.length() {
+    if self.active[i].pitch == p {
+      let old = self.active[i]
+      let end_s = if offset > old.start_secs + 0.01 { offset } else { old.start_secs + 0.01 }
+      self.notes.push(RecordedNote::{
+        pitch: old.pitch,
+        velocity: old.velocity,
+        start_secs: old.start_secs,
+        end_secs: end_s,
+      })
+      let mut k = i
+      while k + 1 < self.active.length() {
+        self.active[k] = self.active[k + 1]
+        k += 1
+      }
+      let _ = self.active.pop()
+      return
+    }
+    i += 1
+  }
+}
+
+pub fn Recorder::control_change(self : Recorder, controller : Int, value : Int, now_secs : Double) -> Unit {
+  if !self.recording { return }
+  let cc = clamp_int(controller, 0, 127)
+  let v = clamp_int(value, 0, 127)
+  let offset = self.elapsed(now_secs)
+  // Deduplicate identical consecutive values on same CC
+  let mut last = -1
+  let mut i = self.controls.length() - 1
+  while i >= 0 {
+    if self.controls[i].controller == cc {
+      last = self.controls[i].value
+      break
+    }
+    i -= 1
+  }
+  if last < 0 && cc == cc_sustain && self.initial_sustain > 0 {
+    last = self.initial_sustain
+  }
+  if last == v { return }
+  if cc == cc_sustain {
+    self.sustain_value = v
+  }
+  self.controls.push(RecordedControl::{ controller: cc, value: v, time_secs: offset })
+}
+
+pub fn Recorder::sustain(self : Recorder, down : Bool, now_secs : Double) -> Unit {
+  self.control_change(cc_sustain, if down { 127 } else { 0 }, now_secs)
+}
+
+/// Finish recording and commit captured notes + CC 64 controls into `proj` on `track_id`
+/// starting at `punch_in_secs`. Returns `None` if nothing was captured.
+pub fn Recorder::finish_into_project(
+  self : Recorder,
+  now_secs : Double,
+  proj : Project,
+  track_id : Int,
+  punch_in_secs~ : Double = 0.0,
+) -> Option[Project] {
+  if !self.recording { return None }
+  let end_offset = self.elapsed(now_secs)
+  // Flush any still-held notes
+  while self.active.length() > 0 {
+    match self.active.pop() {
+      Some(old) => {
+        let end_s = if end_offset > old.start_secs + 0.02 { end_offset } else { old.start_secs + 0.02 }
+        self.notes.push(RecordedNote::{
+          pitch: old.pitch,
+          velocity: old.velocity,
+          start_secs: old.start_secs,
+          end_secs: end_s,
+        })
+      }
+      None => ()
+    }
+  }
+  self.recording = false
+
+  if self.notes.length() == 0 && self.controls.length() == 0 {
+    return None
+  }
+
+  let out = clone_project(proj)
+  let mut ch = 0
+  let mut ti = 0
+  while ti < out.tracks.length() {
+    if out.tracks[ti].id == track_id {
+      ch = out.tracks[ti].channel
+      break
+    }
+    ti += 1
+  }
+
+  let base_secs = if punch_in_secs < 0.0 { 0.0 } else { punch_in_secs }
+  let reg_start = project_secs_to_tick(out, base_secs)
+  let reg_end = project_secs_to_tick(out, base_secs + end_offset)
+  let reg_dur = if reg_end > reg_start + out.ppq { reg_end - reg_start } else { out.ppq * 4 }
+  let reg_id = out.next_region_id
+  out.regions.push(Region::{
+    id: reg_id,
+    track_id: track_id,
+    name: "Take \{reg_id}",
+    start_tick: reg_start,
+    duration_ticks: reg_dur,
+  })
+
+  let mut next_nid = out.next_note_id
+  let mut ni = 0
+  while ni < self.notes.length() {
+    let rn = self.notes[ni]
+    let t0 = project_secs_to_tick(out, base_secs + rn.start_secs)
+    let t1 = project_secs_to_tick(out, base_secs + rn.end_secs)
+    let dur = if t1 > t0 + 20 { t1 - t0 } else { 20 }
+    out.notes.push(Note::{
+      id: next_nid,
+      pitch: clamp_int(rn.pitch, 0, 127),
+      start_tick: t0,
+      duration_ticks: dur,
+      velocity: clamp_int(rn.velocity, 1, 127),
+      channel: ch,
+      track: track_id,
+      region_id: reg_id,
+      hand: None,
+      voice: 0,
+    })
+    next_nid += 1
+    ni += 1
+  }
+
+  let mut next_cid = out.next_control_id
+  // Seed initial sustain if held down at start
+  if self.initial_sustain > 0 {
+    out.controls.push(ControlEvent::{
+      id: next_cid,
+      tick: reg_start,
+      controller: cc_sustain,
+      value: self.initial_sustain,
+      channel: ch,
+      track: track_id,
+      region_id: reg_id,
+    })
+    next_cid += 1
+  }
+  let mut ci = 0
+  while ci < self.controls.length() {
+    let rc = self.controls[ci]
+    let t = project_secs_to_tick(out, base_secs + rc.time_secs)
+    out.controls.push(ControlEvent::{
+      id: next_cid,
+      tick: t,
+      controller: rc.controller,
+      value: rc.value,
+      channel: ch,
+      track: track_id,
+      region_id: reg_id,
+    })
+    next_cid += 1
+    ci += 1
+  }
+  // Close unclosed sustain at end of take
+  if self.sustain_value >= 64 {
+    out.controls.push(ControlEvent::{
+      id: next_cid,
+      tick: reg_start + reg_dur,
+      controller: cc_sustain,
+      value: 0,
+      channel: ch,
+      track: track_id,
+      region_id: reg_id,
+    })
+    next_cid += 1
+  }
+
+  Some(Project::{
+    title: out.title,
+    composer: out.composer,
+    ppq: out.ppq,
+    bpm: out.bpm,
+    tempos: out.tempos,
+    time_sig_num: out.time_sig_num,
+    time_sig_den: out.time_sig_den,
+    split_pitch: out.split_pitch,
+    visual: out.visual,
+    tracks: out.tracks,
+    regions: out.regions,
+    notes: out.notes,
+    controls: out.controls,
+    next_note_id: next_nid,
+    next_control_id: next_cid,
+    next_region_id: reg_id + 1,
+    next_track_id: out.next_track_id,
+  })
+}
