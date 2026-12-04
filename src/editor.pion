@@ -814,3 +814,272 @@ pub fn set_project_split(proj : Project, split_pitch : Int) -> Project {
     proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
   )
 }
+
+// --- Deep Piano Roll Editing Operations (v0.5.0) ---
+
+pub fn split_note_at_tick(proj : Project, note_id : Int, split_tick : Int) -> (Project, Int) {
+  let mut found = -1
+  let mut i = 0
+  while i < proj.notes.length() {
+    if proj.notes[i].id == note_id { found = i; break }
+    i += 1
+  }
+  if found < 0 { return (clone_project(proj), -1) }
+  let target = proj.notes[found]
+  let end_tick = target.start_tick + target.duration_ticks
+  if split_tick <= target.start_tick + 30 || split_tick >= end_tick - 30 {
+    return (clone_project(proj), -1)
+  }
+  let new_id = proj.next_note_id
+  let notes : Array[Note] = []
+  i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if i == found {
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick,
+        duration_ticks: split_tick - n.start_tick,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+      notes.push(Note::{
+        id: new_id, pitch: n.pitch, start_tick: split_tick,
+        duration_ticks: end_tick - split_tick,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  let next_proj = rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    new_id + 1, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+  (next_proj, new_id)
+}
+
+pub fn duplicate_notes(proj : Project, ids : Array[Int], offset_ticks : Int) -> (Project, Array[Int]) {
+  if ids.length() == 0 { return (clone_project(proj), []) }
+  let mut min_tick = 2000000000
+  let mut max_end = 0
+  let mut matched = 0
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      if n.start_tick < min_tick { min_tick = n.start_tick }
+      let e = n.start_tick + n.duration_ticks
+      if e > max_end { max_end = e }
+      matched += 1
+    }
+    i += 1
+  }
+  if matched == 0 { return (clone_project(proj), []) }
+  let shift = if offset_ticks > 0 {
+    offset_ticks
+  } else {
+    let raw_span = max_end - min_tick
+    let ppq = if proj.ppq > 0 { proj.ppq } else { 480 }
+    let beats = (raw_span + ppq - 1) / ppq
+    if beats < 1 { ppq } else { beats * ppq }
+  }
+  let notes = clone_notes(proj.notes)
+  let new_ids : Array[Int] = []
+  let mut next_id = proj.next_note_id
+  i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      notes.push(Note::{
+        id: next_id, pitch: n.pitch,
+        start_tick: n.start_tick + shift,
+        duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+      new_ids.push(next_id)
+      next_id += 1
+    }
+    i += 1
+  }
+  let next_proj = rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    next_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+  (next_proj, new_ids)
+}
+
+pub fn legato_notes(proj : Project, ids : Array[Int]) -> Project {
+  if ids.length() < 2 { return clone_project(proj) }
+  let notes : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      let mut next_start = 2000000000
+      let mut j = 0
+      while j < proj.notes.length() {
+        let m = proj.notes[j]
+        if id_in_list(m.id, ids) && m.track == n.track && m.start_tick > n.start_tick {
+          if m.start_tick < next_start { next_start = m.start_tick }
+        }
+        j += 1
+      }
+      let new_dur = if next_start < 2000000000 {
+        let gap = next_start - n.start_tick - 2
+        if gap < 30 { 30 } else { gap }
+      } else {
+        n.duration_ticks
+      }
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: new_dur,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn scale_notes_velocity(proj : Project, ids : Array[Int], delta : Int) -> Project {
+  if ids.length() == 0 || delta == 0 { return clone_project(proj) }
+  let notes : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: clamp_int(n.velocity + delta, 1, 127),
+        channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn humanize_notes(proj : Project, ids : Array[Int], timing_ticks : Int, vel_range : Int) -> Project {
+  if ids.length() == 0 { return clone_project(proj) }
+  let t_span = if timing_ticks < 0 { 0 } else { timing_ticks }
+  let v_span = if vel_range < 0 { 0 } else { vel_range }
+  let notes : Array[Note] = []
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      let hash1 = ((n.id * 1103515245 + n.start_tick * 12345 + n.pitch * 31) & 0x7FFFFFFF)
+      let hash2 = ((hash1 * 48271 + 7919) & 0x7FFFFFFF)
+      let dt = if t_span > 0 { (hash1 % (t_span * 2 + 1)) - t_span } else { 0 }
+      let dv = if v_span > 0 { (hash2 % (v_span * 2 + 1)) - v_span } else { 0 }
+      let st = if n.start_tick + dt < 0 { 0 } else { n.start_tick + dt }
+      let vel = clamp_int(n.velocity + dv, 12, 127)
+      notes.push(Note::{
+        id: n.id, pitch: n.pitch, start_tick: st, duration_ticks: n.duration_ticks,
+        velocity: vel, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn invert_notes_pitch(proj : Project, ids : Array[Int]) -> Project {
+  if ids.length() < 2 { return clone_project(proj) }
+  let mut min_p = 127
+  let mut max_p = 0
+  let mut i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      if n.pitch < min_p { min_p = n.pitch }
+      if n.pitch > max_p { max_p = n.pitch }
+    }
+    i += 1
+  }
+  if min_p >= max_p { return clone_project(proj) }
+  let sum_axis = min_p + max_p
+  let notes : Array[Note] = []
+  i = 0
+  while i < proj.notes.length() {
+    let n = proj.notes[i]
+    if id_in_list(n.id, ids) {
+      let inv = clamp_int(sum_axis - n.pitch, 21, 108)
+      notes.push(Note::{
+        id: n.id, pitch: inv, start_tick: n.start_tick, duration_ticks: n.duration_ticks,
+        velocity: n.velocity, channel: n.channel, track: n.track, region_id: n.region_id,
+        hand: n.hand, voice: n.voice,
+      })
+    } else {
+      notes.push(n)
+    }
+    i += 1
+  }
+  rebuild_project(
+    proj, clone_tempos(proj.tempos), clone_tracks(proj.tracks), clone_regions(proj.regions),
+    notes, clone_controls(proj.controls), proj.visual, proj.split_pitch,
+    proj.next_note_id, proj.next_control_id, proj.next_region_id, proj.next_track_id,
+  )
+}
+
+pub fn chord_intervals(chord_kind : Int) -> Array[Int] {
+  match chord_kind {
+    1 => [0, 4, 7]
+    2 => [0, 3, 7]
+    3 => [0, 4, 7, 11]
+    4 => [0, 4, 7, 10]
+    5 => [0, 12]
+    _ => [0]
+  }
+}
+
+pub fn add_chord_notes(
+  proj : Project,
+  root_pitch : Int,
+  start_tick : Int,
+  duration_ticks : Int,
+  velocity : Int,
+  track : Int,
+  chord_kind : Int,
+) -> (Project, Array[Int]) {
+  let intervals = chord_intervals(chord_kind)
+  let mut cur = proj
+  let ids : Array[Int] = []
+  let mut i = 0
+  while i < intervals.length() {
+    let p = root_pitch + intervals[i]
+    if p >= 21 && p <= 108 {
+      let nid = cur.next_note_id
+      cur = add_note_to_project(cur, p, start_tick, duration_ticks, velocity, track)
+      ids.push(nid)
+    }
+    i += 1
+  }
+  (cur, ids)
+}
+

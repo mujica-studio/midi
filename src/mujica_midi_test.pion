@@ -192,3 +192,42 @@ test "playback collects multi-channel NoteOn/CC64/ProgramChange events" {
   let active = active_notes_at(proj, 0.1)
   debug_assert(active.length() >= 2, "active_notes_at sees sounding notes")
 }
+
+test "v0.5.0 deep Piano Roll ops: split, duplicate, legato, scale velocity, humanize, invert, chord" {
+  let base = demo_moonlight()
+  // Start with a fresh empty note array by deleting all notes
+  let all_ids : Array[Int] = []
+  let mut k = 0
+  while k < base.notes.length() { all_ids.push(base.notes[k].id); k += 1 }
+  let p0 = delete_notes_by_ids(base, all_ids)
+  let id1 = p0.next_note_id
+  let p1 = add_note_to_project(p0, 60, 0, 480, 90, 0)
+  let (p2, id2) = split_note_at_tick(p1, id1, 240)
+  debug_assert(id2 > 0 && p2.notes.length() == 2, "split creates 2 contiguous halves")
+  debug_assert(p2.notes[0].duration_ticks == 240 && p2.notes[1].start_tick == 240 && p2.notes[1].duration_ticks == 240, "split durations exact")
+
+  let (p3, dup_ids) = duplicate_notes(p2, [id1, id2], 0)
+  debug_assert(dup_ids.length() == 2 && p3.notes.length() == 4, "duplicate clones selection")
+  debug_assert(p3.notes[2].start_tick == 480 && p3.notes[3].start_tick == 720, "auto-span shifts right by 1 beat")
+
+  let id_short = p0.next_note_id
+  let p4 = add_note_to_project(p0, 60, 0, 120, 80, 0)
+  let id_next = p4.next_note_id
+  let p5 = add_note_to_project(p4, 64, 480, 240, 80, 0)
+  let p6 = legato_notes(p5, [id_short, id_next])
+  debug_assert(p6.notes[0].duration_ticks == 478, "legato stretches first note to next start minus 2 ticks")
+
+  let p7 = scale_notes_velocity(p5, [id_short, id_next], 15)
+  debug_assert(p7.notes[0].velocity == 95 && p7.notes[1].velocity == 95, "relative velocity scaling works")
+
+  let p8 = invert_notes_pitch(p5, [id_short, id_next])
+  debug_assert(p8.notes[0].pitch == 64 && p8.notes[1].pitch == 60, "invert mirrors pitches around axis")
+
+  let p9 = humanize_notes(p5, [id_short, id_next], 12, 8)
+  debug_assert(p9.notes.length() == 2, "humanize preserves note count")
+
+  let (p10, chord_ids) = add_chord_notes(p0, 60, 0, 480, 96, 0, 1)
+  debug_assert(chord_ids.length() == 3 && p10.notes.length() == 3, "major triad inserts 3 notes")
+  debug_assert(p10.notes[0].pitch == 60 && p10.notes[1].pitch == 64 && p10.notes[2].pitch == 67, "C-E-G pitches")
+}
+
